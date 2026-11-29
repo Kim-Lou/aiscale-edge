@@ -1,0 +1,21 @@
+# Copy outside the repository and fill from verified hardware settings.
+# For HCNET_SDK, use an absolute path if the SDK is outside the default location.
+HCNET_SDK=''
+
+SCAN_PORT=''
+SCAN_BAUD=''
+SCAN_FORMAT=''
+
+SCALE_PORT=''
+SCALE_BAUD=''
+SCALE_FORMAT=''
+SCALE_UNIT=''
+SCALE_FUNCTION=''
+SCALE_START=''
+SCALE_COUNT=''
+
+CAMERA_HOST=''
+CAMERA_PORT=''
+CAMERA_CHANNEL=''
+CAMERA_USER=''
+CAPTURE_DIR=''
