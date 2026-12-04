@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIScale Edge · 现场称重</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100dvh; display: grid; grid-template-rows: auto 1fr; background: #fafbf8; color: #141814; font: 16px system-ui, sans-serif; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding: 18px clamp(18px,5vw,64px); background: #edf0eb; }
+header { background: #000; color: #fff; border-bottom: 1px solid #333; }
+header small { color: #e3e7e3; }
+header button { background: #000; color: #fff; border-color: #fff; }
+header button:focus-visible { outline-color: #fff; }
+small, .secondary { color: #3e4840; }
+#screen { background: #fff; color: #000; }
+main { display: grid; place-content: center; text-align: center; padding: 40px 16px; }
+.phase { justify-self: center; color: #145438; background: #e0efe5; padding: 6px 16px; border-radius: 6px; font-weight: 750; margin: 0; }
+[data-tone="working"] .phase { color: #754500; background: #fff0cc; }
+@font-face { font-family: "DS-Digital"; src: url("DS-DIGIB-2.ttf") format("truetype"); font-weight: 700; font-display: swap; }
+.weight { font: 700 clamp(64px, min(29vw, 45dvh), 420px)/1 "DS-Digital", monospace; white-space: nowrap; }
+#weight { display: inline-block; min-width: 2.35em; text-align: center; }
+.unit { font: 700 .24em system-ui, sans-serif; margin-left: .12em; color: #000; }
+h1 { margin: 16px 0 8px; font-size: clamp(23px, 4vw, 46px); }
+.secondary { margin: 0; min-height: 1.5em; color: #202020; font-size: 18px; font-weight: 700; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; }
+button { font: inherit; min-height: 44px; padding: 8px 16px; border: 1px solid #000; border-radius: 8px; color: #000; background: #fff; cursor: pointer; }
+button.primary:enabled { color: #fff; background: #000; border-color: #000; font-weight: 700; }
+button:disabled { color: #595959; background: #e5e5e5; border-color: #999; cursor: default; }
+button:focus-visible { outline: 3px solid #000; outline-offset: 3px; }
+[hidden] { display: none !important; }
+.connections { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; padding: 0; list-style: none; }
+.debug {
+  --diagnostic-text: #171717;
+  --diagnostic-muted: #525252;
+  --diagnostic-border: #dedede;
+  display: block;
+  align-self: start;
+  width: min(100%, 1120px);
+  margin-inline: auto;
+  padding: 28px clamp(16px, 4vw, 40px) 32px;
+  text-align: left;
+  color: var(--diagnostic-text);
+  font-size: 14px;
+  line-height: 1.5;
+}
+body:has(.debug:not([hidden])) { background: #f5f5f5; }
+.debug h1 { margin: 0; font-size: 26px; line-height: 1.25; }
+.debug h2, .debug h3 { margin: 0; font-size: 16px; line-height: 1.35; }
+.debug-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+.debug-intro { color: var(--diagnostic-muted); font-size: 14px; margin: 4px 0 0; }
+#language { font: inherit; min-height: 44px; padding: 6px 12px; margin-inline-start: 8px; border: 1px solid #737373; border-radius: 8px; color: var(--diagnostic-text); background: #fff; }
+#language:focus-visible { outline: 2px solid #171717; outline-offset: 3px; }
+.hardware-section { margin-top: 22px; }
+.hardware-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 10px; }
+.device-card, .diagnostic-panel { min-width: 0; border: 1px solid var(--diagnostic-border); border-radius: 12px; background: #fff; }
+.device-card { padding: 14px; }
+.device-card-head { display: flex; align-items: center; gap: 10px; }
+.device-icon { display: grid; place-items: center; flex: 0 0 36px; height: 36px; border-radius: 9px; background: #eeeeee; color: #252525; }
+.device-icon .icon { width: 20px; height: 20px; }
+.device-note { color: var(--diagnostic-muted); margin: 6px 0 10px; overflow-wrap: anywhere; }
+.state-tag { display: inline-flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 999px; color: #525252; background: #eeeeee; font-size: 13px; font-weight: 600; }
+.state-tag::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.debug-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.diagnostic-panel h2 { padding: 12px 14px; border-bottom: 1px solid var(--diagnostic-border); }
+.diagnostic-panel dl { margin: 0; padding: 0 14px; }
+.diagnostic-panel dl div { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 8px; min-height: 38px; padding: 6px 0; }
+.diagnostic-panel dl div + div { border-top: 1px solid var(--diagnostic-border); }
+.diagnostic-panel dt { color: var(--diagnostic-muted); }
+.diagnostic-panel dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+@media (max-width: 680px) {
+  .hardware-grid, .debug-columns { grid-template-columns: 1fr; }
+}
+dialog { width: min(420px, calc(100% - 32px)); border: 1px solid #606e63; border-radius: 12px; padding: 24px; color: inherit; background: #fafbf8; }
+dialog::backdrop { background: #14181488; }
+dialog input { display: block; width: 100%; margin: 8px 0; padding: 10px; font: inherit; }
+#error { color: #8c221a; min-height: 1.5em; }
+
+.icon { width: 24px; height: 24px; display: block; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+button { display: inline-grid; place-items: center; min-width: 48px; }
+.connections li { display: flex; align-items: center; gap: 5px; }
+.connections .icon { width: 26px; height: 26px; color: #fff; stroke-width: 2.6; }
+.connections .signal .icon { width: 18px; height: 18px; color: #a9edc2; stroke-width: 3; }
+.connections [data-connected="false"] .signal .icon { color: #ffb3b3; }
+.diagnostic-icon { display: inline-flex; vertical-align: middle; color: #145438; margin-right: 8px; }
+.phase .icon { width: 32px; height: 32px; stroke-width: 2.8; }
+@media (min-width: 850px) and (max-height: 650px) {
+  header { padding: 8px 24px; }
+  #screen { padding: 12px 20px; }
+  .weight { font-size: min(31vw, 53dvh, 360px); }
+  #prompt { margin-top: 6px; font-size: 32px; }
+  .debug { padding-block: 16px; }
+}
+</style>
+<header>
+  <strong>AIScale Edge <small data-translate>／ 设备待配置</small></strong>
+  <ul class="connections" aria-label="连接状态">
+    <li>● 秤：待验证</li><li>● 扫码器：待验证</li>
+    <li>● 摄像头：待验证</li><li id="cloud-connection">● 云平台：待验证</li>
+  </ul>
+  <button id="open-debug">调试页面</button>
+</header>
+<main id="screen">
+  <p class="phase" id="phase" role="img"></p>
+  <div class="weight"><span id="weight"></span><span class="unit">kg</span></div>
+  <div role="status"><h1 id="prompt"></h1><p class="secondary" id="detail"></p></div>
+</main>
+<main class="debug" id="debug" hidden>
+  <div class="debug-heading">
+    <div>
+      <h1 data-translate>设备调试</h1>
+      <p class="debug-intro" data-translate>实机状态尚未接入</p>
+    </div>
+    <div><label for="language" data-translate>语言</label>
+      <select id="language"><option value="zh-CN" lang="zh-CN">中文</option><option value="en" lang="en">English</option></select>
+    </div>
+  </div>
+  <section class="hardware-section" aria-labelledby="hardware-title">
+    <h2 id="hardware-title" data-translate>硬件状态</h2>
+    <div class="hardware-grid">
+      <article class="device-card">
+        <div class="device-card-head"><span class="device-icon" data-device-icon="scale" aria-hidden="true"></span><h3 data-translate>称重仪表</h3></div>
+        <p class="device-note" data-translate>D056 · RS232 读重</p>
+        <span class="state-tag" data-translate>待验证</span>
+      </article>
+      <article class="device-card">
+        <div class="device-card-head"><span class="device-icon" data-device-icon="scan" aria-hidden="true"></span><h3 data-translate>扫码器</h3></div>
+        <p class="device-note" data-translate>Q340 · USB 扫码与 NFC</p>
+        <span class="state-tag" data-translate>待验证</span>
+      </article>
+      <article class="device-card">
+        <div class="device-card-head"><span class="device-icon" data-device-icon="camera" aria-hidden="true"></span><h3 data-translate>摄像头</h3></div>
+        <p class="device-note" data-translate>海康 · 网络抓拍</p>
+        <span class="state-tag" data-translate>待验证</span>
+      </article>
+    </div>
+  </section>
+  <div class="debug-columns"><section class="diagnostic-panel">
+  <h2 data-translate>系统版本</h2>
+  <dl id="system-versions">
+    <div><dt data-translate>现场屏预览</dt><dd>v0.1.0</dd></div>
+    <div><dt data-translate>Edge 服务版本</dt><dd data-translate>未接入</dd></div>
+    <div><dt data-translate>设备操作系统</dt><dd data-translate>未接入</dd></div>
+  </dl>
+  </section><section class="diagnostic-panel" aria-labelledby="cloud-title">
+    <h2 id="cloud-title" data-translate>平台连接</h2>
+    <dl id="cloud-diagnostics">
+      <div><dt data-translate>设备编码</dt><dd data-translate>未接入</dd></div>
+      <div><dt data-translate>注册状态</dt><dd data-translate>待核验</dd></div>
+      <div><dt data-translate>心跳状态</dt><dd data-translate>未接入</dd></div>
+      <div><dt data-translate>最后成功</dt><dd>—</dd></div>
+      <div><dt data-translate>连续失败</dt><dd>—</dd></div>
+    </dl>
+  </section></div>
+</main>
+<dialog id="debug-login" aria-labelledby="login-title">
+  <form id="debug-form">
+    <h2 id="login-title" data-translate>进入调试页面</h2>
+    <label for="password" data-translate>调试密码</label>
+    <input id="password" type="password" required autofocus aria-describedby="error">
+    <p id="error" role="alert"></p>
+    <div class="controls"><button type="button" id="cancel-login">取消</button><button class="primary">进入调试</button></div>
+  </form>
+</dialog>
+<script>
+const english = {
+  "秤：待验证": "Scale: not verified",
+  "扫码器：待验证": "Scanner: not verified",
+  "摄像头：待验证": "Camera: not verified",
+  "云平台：待验证": "Cloud: not verified",
+  "硬件状态": "Hardware status",
+  "待验证": "Not verified",
+  "D056 · RS232 读重": "D056 · RS232 readout",
+  "Q340 · USB 扫码与 NFC": "Q340 · USB QR and NFC",
+  "海康 · 网络抓拍": "Hikvision · Network capture",
+  "待核验": "Not verified",
+  "AIScale Edge · 现场称重": "AIScale Edge · Weighing",
+  "／ 设备待配置": "/ Device not configured",
+  "连接状态": "Connection status",
+  "秤：已连接": "Scale: Connected",
+  "扫码器：已连接": "Scanner: Connected",
+  "摄像头：已连接": "Camera: Connected",
+  "云平台：已连接": "Cloud: Connected",
+  "已连接": "Connected",
+  "未连接": "Disconnected",
+  "设备调试": "Diagnostics",
+  "实机状态尚未接入": "Live diagnostics not connected",
+  "硬件与云平台": "Hardware and cloud",
+  "称重仪表": "Scale",
+  "扫码器": "Scanner",
+  "摄像头": "Camera",
+  "云平台": "Cloud",
+  "待验证 · D056 读重": "D056 readout pending verification",
+  "待验证 · Q340 USB 扫码与刷卡": "Q340 USB QR and NFC pending verification",
+  "待验证 · 海康抓拍": "Hikvision capture pending verification",
+  "系统版本": "System versions",
+  "现场屏预览": "Display preview",
+  "Edge 服务版本": "Edge service version",
+  "设备操作系统": "Device OS",
+  "未接入": "Unavailable",
+  "进入调试页面": "Open diagnostics",
+  "调试密码": "Diagnostics password",
+  "返回称重": "Back to weighing",
+  "调试页面": "Diagnostics",
+  "密码错误，请重试。": "Incorrect password. Try again.",
+  "重置": "Reset",
+  "取消": "Cancel",
+  "进入调试": "Unlock diagnostics",
+  "待扫码": "Ready to scan",
+  "请扫码开始称重": "Scan to start weighing",
+  "身份已校验": "Identity verified",
+  "扫码成功，请称重": "Scan accepted. Place item on scale.",
+  "请放置物品并保持秤台稳定": "Keep the scale steady.",
+  "稳定中": "Stabilizing",
+  "正在称重，请勿移动物品": "Weighing. Keep the item still.",
+  "实时重量": "Live weight",
+  "重量已锁定": "Weight locked",
+  "正在保存本次称重": "Saving measurement",
+  "正在保存称重记录和抓拍照片": "Saving the weight and photo",
+  "已保存 · 等待清台": "Saved · Waiting for empty scale",
+  "称重完成，请移走物品": "Weighing complete. Remove item.",
+  "照片已保存 · 待同步": "Photo saved · Sync pending",
+  "正在确认空台": "Checking empty scale",
+  "请保持秤台清空": "Keep the scale clear",
+  "确认空台后可开始下一笔": "Next measurement starts when the scale is clear.",
+  "语言": "Language",
+  "平台连接": "Platform connection",
+  "心跳状态": "Heartbeat",
+  "最后成功": "Last success",
+  "连续失败": "Consecutive failures",
+  "在线": "Online",
+  "重试中": "Retrying",
+  "离线 · 自动重连中": "Offline · Reconnecting",
+  "已自动恢复": "Automatically recovered",
+  "设备编码": "Device ID",
+  "注册状态": "Registration",
+  "待验证": "Not verified",
+  "D056 · RS232 读重": "D056 · RS232 readout",
+  "Q340 · USB 扫码与 NFC": "Q340 · USB QR and NFC",
+  "海康 · 网络抓拍": "Hikvision · Network capture",
+  "待核验": "Factory registered · Credential configured",
+  "连接中": "Connecting",
+  "云平台：连接中": "Cloud: Connecting",
+  "云平台：离线": "Cloud: Offline"
+};
+const languagePicker = document.querySelector('#language');
+const languageKey = 'aiscale-edge-language';
+let language = 'zh-CN';
+try {
+  if (localStorage.getItem(languageKey) === 'en') language = 'en';
+} catch {
+  // The preview remains usable with browser storage disabled.
+}
+const translate = (text) => language === 'en' ? (english[text] ?? text) : text;
+
+const screen = document.querySelector('#screen');
+const phase = document.querySelector('#phase');
+const weight = document.querySelector('#weight');
+const prompt = document.querySelector('#prompt');
+const detail = document.querySelector('#detail');
+
+const debug = document.querySelector('#debug');
+const debugButton = document.querySelector('#open-debug');
+const debugLogin = document.querySelector('#debug-login');
+const password = document.querySelector('#password');
+const loginError = document.querySelector('#error');
+
+function showDebug(visible) {
+  screen.hidden = visible;
+  debug.hidden = !visible;
+  setIcon(debugButton, visible ? 'back' : 'debug', visible ? '返回称重' : '调试页面');
+}
+
+debugButton.addEventListener('click', () => {
+  if (!debug.hidden) {
+    showDebug(false);
+    return;
+  }
+  password.value = '';
+  loginError.textContent = '';
+  debugLogin.showModal();
+});
+document.querySelector('#cancel-login').addEventListener('click', () => debugLogin.close());
+document.querySelector('#debug-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  if (password.value !== 'admin') {
+    loginError.textContent = translate('密码错误，请重试。');
+    password.select();
+    return;
+  }
+  password.value = '';
+  debugLogin.close();
+  showDebug(true);
+});
+
+const icons = {
+  scale: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 9a5 5 0 0 1 8 0l-4 4-4-4Z"/>',
+  scan: '<path d="M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M3 12h18"/>',
+  camera: '<path d="M3 7h5l2-3h4l2 3h5v13H3z"/><circle cx="12" cy="13" r="3"/>',
+  cloud: '<path d="M6 18a4 4 0 0 1-.8-8A6 6 0 0 1 17 9a4.5 4.5 0 0 1 1 9Z"/>',
+  debug: '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="8" cy="6" r="2" fill="currentColor"/><circle cx="16" cy="12" r="2" fill="currentColor"/><circle cx="10" cy="18" r="2" fill="currentColor"/>',
+  back: '<path d="m11 5-7 7 7 7M4 12h16"/>',
+  reset: '<path d="M4 4v6h6M4 10a8 8 0 1 1 1 8"/>',
+  play: '<path d="m8 4 13 8-13 8Z"/>',
+  remove: '<path d="M4 13h16v8H4zM12 11V3m-4 4 4-4 4 4"/>',
+  check: '<path d="m5 12 4 4L19 6"/>',
+  save: '<path d="M4 3h13l3 3v15H4zM8 3v6h8V3M8 21v-7h8v7"/>',
+  close: '<path d="m6 6 12 12M18 6 6 18"/>',
+  login: '<path d="M13 4h7v16h-7M3 12h12m-4-4 4 4-4 4"/>',
+};
+
+function setIcon(element, icon, label) {
+  element.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true">' + icons[icon] + '</svg>';
+  element.dataset.iconLabel = label;
+  element.setAttribute('aria-label', translate(label));
+  element.title = translate(label);
+}
+
+function setConnection(item, icon, label, connected) {
+  setIcon(item, icon, label);
+  item.dataset.connected = connected;
+  const signal = document.createElement('span');
+  signal.className = 'signal';
+  setIcon(signal, connected ? 'check' : 'close', connected ? '已连接' : '未连接');
+  signal.setAttribute('aria-hidden', 'true');
+  item.append(signal);
+}
+
+document.querySelectorAll('.connections li').forEach((item, index) => {
+  const labels = ['秤：待验证', '扫码器：待验证', '摄像头：待验证', '云平台：待验证'];
+  setIcon(item, ['scale', 'scan', 'camera', 'cloud'][index], labels[index]);
+});
+
+document.querySelectorAll('[data-device-icon]').forEach((element) => {
+  setIcon(element, element.dataset.deviceIcon, '');
+});
+setIcon(debugButton, 'debug', '调试页面');
+setIcon(document.querySelector('#cancel-login'), 'close', '取消');
+setIcon(document.querySelector('#debug-form .primary'), 'login', '进入调试');
+
+function showIdle() {
+  setIcon(phase, 'scan', '待扫码');
+  prompt.textContent = translate('请扫码开始称重');
+  detail.textContent = '';
+  weight.textContent = '0.00';
+  screen.dataset.tone = 'ready';
+}
+
+const staticText = [...document.querySelectorAll('[data-translate]')].map((element) => {
+  const node = element.lastChild;
+  return [node, node.textContent];
+});
+
+function applyLanguage() {
+  document.documentElement.lang = language;
+  document.title = translate('AIScale Edge · 现场称重');
+  languagePicker.value = language;
+  document.querySelector('.connections').setAttribute('aria-label', translate('连接状态'));
+  staticText.forEach(([node, source]) => { node.textContent = translate(source); });
+  document.querySelectorAll('[data-icon-label]').forEach((element) => {
+    const label = translate(element.dataset.iconLabel);
+    element.setAttribute('aria-label', label);
+    element.title = label;
+  });
+  showIdle();
+}
+
+languagePicker.addEventListener('change', () => {
+  language = languagePicker.value;
+  try {
+    localStorage.setItem(languageKey, language);
+  } catch {
+    // Language still applies for the current page.
+  }
+  applyLanguage();
+});
+applyLanguage();
+</script>
+</html>

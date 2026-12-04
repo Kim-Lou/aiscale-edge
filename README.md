@@ -1,14 +1,14 @@
 # AIScale Edge
 
-AI 称重机上位机的 C++ 工程。目标部署环境为 K1 MINI 上的 Ubuntu ARM64。本版交付可独立运行的设备探针，用于首次硬件联调。主程序入口仍为工程骨架。
+AI 称重机上位机的 C++ 工程。目标部署环境为 K1 MINI 上的 Ubuntu ARM64。当前提供设备探针以及用于模拟联调的 SQLite 待传队列和 v2 同步命令。
 
 ## 构建
 
-使用支持 C++17 的编译器和 Make。在目标板或本机运行：
+使用支持 C++17 的编译器、Make、SQLite（3.38 及以上，启用 JSON）和 libcurl 开发文件。Ubuntu 可安装 `libsqlite3-dev` 和 `libcurl4-openssl-dev`。在目标板或本机运行：
 
 ```sh
 make
-./build/aiscale-edge
+./build/aiscale-edge --help
 ```
 
 ## 目录
@@ -39,6 +39,25 @@ make all probes hcnet-probe
 ```
 
 ### 从 GitHub 部署及更新
+
+每次本地修改现场屏，都同步递增 `deploy/k1mini/field-screen.py` 中的 `DISPLAY_VERSION`。同一版部署到多台设备时沿用同一个版本号。更新并重开界面后，可在首页右上角和 F2「设备设置」核对现场屏版本。
+
+### scale001 和 scale002 完整部署
+
+从能通过 SSH 登录两台板的 Mac 终端进入项目目录，打包一次，再用同一个包部署两台：
+
+```sh
+bash deploy/k1mini/package-release.sh full /tmp/aiscale-full.tgz
+bash deploy/k1mini/rollout-release.sh full /tmp/aiscale-full.tgz
+```
+
+完整包包含源码、现场屏、字体、海康 ARM64 SDK 和安装脚本。首次部署在板上通过 Ubuntu 软件源安装系统依赖，需要可访问软件源及 `sudo` 权限。安装程序编译主程序和两个探针，验证命令行和模拟回放，并设置桌面自动登录和现场屏启动。现场设备参数仍由各板的 `~/.config/aiscale-edge` 管理。安装后重新登录图形桌面或在空闲时重启，确认 HDMI 显示和设备接入。
+
+### 从 GitHub 更新两台设备
+
+发布到 GitHub 的 `main` 后，在 Mac 上运行 `bash deploy/k1mini/update-from-github.sh`。它下载并打印同一个提交号，用首次安装留在板上的 SDK 重新编译主程序和探针，同时更新现场屏。更新包不包含本地未提交的修改。新版构建和回放通过后才切换 `~/.local/share/aiscale-edge/current`；已有图形会话时验证现场屏窗口，并在验证失败时恢复旧版本。
+
+### 主程序和探针
 
 在 K1 MINI 的 Ubuntu ARM64 上准备 Git、Make、G++ 和 Python 3。私有仓库先配置只读 SSH 部署密钥。海康 SDK 另行复制到板上，保留 `incCn`、`MakeAll` 及其组件目录。
 
@@ -88,6 +107,8 @@ export HCNET_SDK
   "$SCALE_UNIT" "$SCALE_FUNCTION" "$SCALE_START" "$SCALE_COUNT"
 ```
 
+随附 D056 手册的首测候选参数为 `19200 / 8N1 / 站号 1 / 功能码 3 / 偏移 518 / 数量 2`，对应 float32 测量值。long 的起始偏移为 1542。核对到货仪表配置后再填写。
+
 探针按一次请求读取数据，验证站号、功能码、长度与 CRC，并输出原始寄存器数据。联调保存空载和不同砝码下的仪表显示与原始数据，核对字节序、符号、小数位、单位和稳定标志，再冻结重量转换。若实物工作于 ASCII 主动上报模式，须先确认协议路线。本探针不写仪表寄存器，不执行置零或标定。
 
 ### 海康 JPEG 抓拍
@@ -121,4 +142,20 @@ python3 tests/replay/probe_smoke.py
 | 称重 A2 | 伪终端覆盖只读请求、合法响应、坏 CRC 与仪表异常 | D056 选配和寄存器映射、砝码、单位和稳定性 |
 | 抓拍 A3 | 使用项目内 ARM64 SDK 头文件完成 C++ 语法检查 | Ubuntu ARM64 链接、依赖加载、登入、抓拍、解码和画面时效 |
 
-首版探针以现场采集证据为交付目标。重量稳定判定、会话配对、SQLite 持久化和云端上传留待设备契约冻结后接入。
+探针用于现场采集证据。重量稳定判定、会话配对和设备采集自动入队留待设备契约冻结后接入。
+
+
+## 模拟称重与 v2 同步
+
+将符合云端 v2 契约的 `metadata.json` 与对应 JPEG 交给命令行。SQLite 文件位于独立持久目录，数据库和辅助文件由当前用户管理。通过部署环境注入 `AISCALE_DEVICE_TOKEN`。
+
+```sh
+./build/aiscale-edge enqueue "$DB_PATH" metadata.json photo.jpg
+./build/aiscale-edge status "$DB_PATH"
+./build/aiscale-edge sync-once "$DB_PATH" "$CLOUD_ORIGIN"
+./build/aiscale-edge status "$DB_PATH"
+```
+
+`CLOUD_ORIGIN` 使用 HTTPS 的主机与可选端口。端到端模拟允许 `http://127.0.0.1:端口`。上传启用 TLS 服务端验证。 `sync-once` 每次尝试一笔，收到与当前事件匹配的 200 或 201 提交回执后标记已同步。超时、断网、回执错误或鉴权失败保留待传。400、409、413、422 将原记录保留在待人工处理状态。同步退出码非零时查看终端诊断及 `status` 中的计数。
+
+本轮由测试或操作员触发重试。定时后台退避、现场采集自动入队和已同步照片保留策略属于正式服务阶段。模拟测试方法见 [AIScale Cloud](../aiscale-cloud/README.md#验证)。

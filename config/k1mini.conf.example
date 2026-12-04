@@ -2,6 +2,7 @@
 # For HCNET_SDK, use an absolute path if the SDK is outside the default location.
 HCNET_SDK=''
 
+SCAN_HID_DEVICE='' # Optional stable /dev/input/by-id/...-event-kbd for display detection
 SCAN_PORT=''
 SCAN_BAUD=''
 SCAN_FORMAT=''

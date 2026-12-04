@@ -20,7 +20,12 @@ case "$mode" in
             "${SCALE_UNIT:?}" "${SCALE_FUNCTION:?}" "${SCALE_START:?}" "${SCALE_COUNT:?}"
         ;;
     camera)
-        sdk=${HCNET_SDK:-../HCnetARM/HCNetSDKV6.1.11.30_build20260805_ArmLinux64}
+        default_sdk=../HCnetARM/HCNetSDKV6.1.11.30_build20260805_ArmLinux64
+        installed_sdk="$HOME/.local/share/aiscale-edge/sdk"
+        if [[ -f "$installed_sdk/MakeAll/libhcnetsdk.so" ]]; then
+            default_sdk="$installed_sdk"
+        fi
+        sdk=${HCNET_SDK:-$default_sdk}
         HCNET_LIB_DIR=$(realpath -- "$sdk/MakeAll")
         export HCNET_LIB_DIR
         export LD_LIBRARY_PATH="$HCNET_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

@@ -63,7 +63,7 @@ def modbus_frame(payload):
 
 
 def modbus(master, response, corrupt=False):
-    assert receive(master, 8).hex() == "010300000001840a"
+    assert receive(master, 8).hex() == "01030206000225b2"
     frame = modbus_frame(bytes.fromhex(response))
     if corrupt:
         frame = frame[:-1] + bytes([frame[-1] ^ 1])
@@ -73,11 +73,11 @@ def modbus(master, response, corrupt=False):
 (out, err), code = with_pty("scan", [], scanner)
 assert code == 0 and out.strip() == "qr_bytes=2 payload_hex=3132", (out, err, code)
 
-args = ["1", "3", "0", "1"]
-(out, err), code = with_pty("weight", args, lambda fd: modbus(fd, "0103021234"))
-assert code == 0 and out.strip() == "register_data_hex=1234", (out, err, code)
+args = ["1", "3", "518", "2"]
+(out, err), code = with_pty("weight", args, lambda fd: modbus(fd, "010304447a0000"))
+assert code == 0 and out.strip() == "register_data_hex=447a0000", (out, err, code)
 
-(out, err), code = with_pty("weight", args, lambda fd: modbus(fd, "0103021234", True))
+(out, err), code = with_pty("weight", args, lambda fd: modbus(fd, "010304447a0000", True))
 assert code == 1 and "CRC" in err and not out, (out, err, code)
 
 (out, err), code = with_pty("weight", args, lambda fd: modbus(fd, "018302"))

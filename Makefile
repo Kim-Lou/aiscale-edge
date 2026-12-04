@@ -5,9 +5,12 @@ BUILD_DIR ?= build
 .PHONY: all
 all: $(BUILD_DIR)/aiscale-edge
 
-$(BUILD_DIR)/aiscale-edge: src/app/main.cpp Makefile
+EDGE_SOURCES := src/app/main.cpp src/adapters/sqlite/outbox.cpp src/adapters/cloud/upload.cpp
+EDGE_HEADERS := src/adapters/sqlite/outbox.hpp src/adapters/cloud/upload.hpp
+
+$(BUILD_DIR)/aiscale-edge: $(EDGE_SOURCES) $(EDGE_HEADERS) Makefile
 	mkdir -p "$(@D)"
-	$(CXX) $(CPPFLAGS) -std=c++17 $(CXXFLAGS) $(LDFLAGS) "$<" $(LDLIBS) -o "$@"
+	$(CXX) $(CPPFLAGS) -std=c++17 $(CXXFLAGS) -Isrc/adapters/sqlite -Isrc/adapters/cloud $(EDGE_SOURCES) $(LDFLAGS) -lsqlite3 -lcurl $(LDLIBS) -o "$@"
 
 HCNET_SDK ?= ../HCnetARM/HCNetSDKV6.1.11.30_build20260805_ArmLinux64
 
