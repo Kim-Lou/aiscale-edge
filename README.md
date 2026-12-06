@@ -4,7 +4,7 @@ AI 称重机上位机的 C++ 工程。目标部署环境为 K1 MINI 上的 Ubunt
 
 ## 构建
 
-使用支持 C++17 的编译器、Make、SQLite（3.38 及以上，启用 JSON）和 libcurl 开发文件。Ubuntu 可安装 `libsqlite3-dev` 和 `libcurl4-openssl-dev`。在目标板或本机运行：
+使用支持 C++17 的编译器、Make、SQLite（3.38 及以上，启用 JSON）、libcurl、TurboJPEG 和 OpenSSL 开发文件。Ubuntu 可安装 `libsqlite3-dev`、`libcurl4-openssl-dev`、`libturbojpeg0-dev` 和 `libssl-dev`。在目标板或本机运行：
 
 ```sh
 make
@@ -56,6 +56,24 @@ bash deploy/k1mini/rollout-release.sh full /tmp/aiscale-full.tgz
 ### 从 GitHub 更新两台设备
 
 发布到 GitHub 的 `main` 后，在 Mac 上运行 `bash deploy/k1mini/update-from-github.sh`。它下载并打印同一个提交号，用首次安装留在板上的 SDK 重新编译主程序和探针，同时更新现场屏。更新包不包含本地未提交的修改。新版构建和回放通过后才切换 `~/.local/share/aiscale-edge/current`；已有图形会话时验证现场屏窗口，并在验证失败时恢复旧版本。
+
+### 配对设备凭证
+
+在 `~/.config/aiscale-edge/` 设置 `cloud-url`（HTTPS 云平台来源）及 `device-id`（出厂设备编号）。打开 F2「设备设置」，输入云平台签发的一次性配对码并点击「配对 / 恢复激活」。激活成功后 Key 保存至该目录的 `device-token`，权限为 0600。回复中断后留空点击同一按钮恢复激活。如果换取响应丢失或待激活 Key 已过期，请管理员重新签发配对码。
+
+无界面时在部署源码根目录运行以下命令，配对码通过隐藏输入读取。激活回执丢失时可追加 `--resume`。
+
+```sh
+python3 deploy/k1mini/device_pairing.py --config "${XDG_CONFIG_HOME:-$HOME/.config}/aiscale-edge"
+```
+
+主程序默认读取同一配置目录的 `device-token`。显式设置的 `AISCALE_DEVICE_TOKEN_FILE` 或旧版 `AISCALE_DEVICE_TOKEN` 可覆盖默认路径。切换到配对签发时，移除启动配置中的旧明文环境变量，或指定指向更新后文件的路径。
+
+板端现场屏启动或配对成功后发送认证心跳，随后每 60 秒发送一次。收到云端回执后更新顶部连接状态和设置中的最近成功时间。Mac 浏览器联调页在页面打开期间按相同周期发送。
+
+### Mac 浏览器联调
+
+在项目根目录运行 `python3 -B preview/server.py`，访问 `http://127.0.0.1:18765/`。浏览器预览连接 AIScale 云平台，使用独立于板端的预览配置目录。可用 `--config` 指定另一目录。设置入口使用浏览器预览调试密码，K1 MINI 上的 GTK 现场屏继续使用板端设置 PIN。
 
 ### 主程序和探针
 
@@ -158,4 +176,6 @@ python3 tests/replay/probe_smoke.py
 
 `CLOUD_ORIGIN` 使用 HTTPS 的主机与可选端口。端到端模拟允许 `http://127.0.0.1:端口`。上传启用 TLS 服务端验证。 `sync-once` 每次尝试一笔，收到与当前事件匹配的 200 或 201 提交回执后标记已同步。超时、断网、回执错误或鉴权失败保留待传。400、409、413、422 将原记录保留在待人工处理状态。同步退出码非零时查看终端诊断及 `status` 中的计数。
 
-本轮由测试或操作员触发重试。定时后台退避、现场采集自动入队和已同步照片保留策略属于正式服务阶段。模拟测试方法见 [AIScale Cloud](../aiscale-cloud/README.md#验证)。
+Edge 发送前处理 JPEG，上传文件最多 500,000 字节，长边最多 1536 像素。按需降低 JPEG 质量和分辨率，已足够小的图可保留原 JPEG。原图留在 SQLite；首次发送前另存上传版本，按该版本重填 `photo_size_bytes` 和 `photo_sha256`，重试复用同一份字节。压缩失败时记录保留待传并输出错误。升级前已提交到云端但丢失回执的旧记录，如果升级后图片内容变化，重试会进入待人工处理状态并返回 409。
+
+本轮由测试或操作员触发重试。定时后台退避、现场采集自动入队和已同步照片保留策略属于正式服务阶段。模拟测试方法见 [AIScale Cloud](../aiscale-cloud/docs/README.md#验证)。

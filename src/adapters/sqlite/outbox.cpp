@@ -1,4 +1,5 @@
 #include "outbox.hpp"
+#include "jpeg.hpp"
 
 #include <sqlite3.h>
 
@@ -90,6 +91,11 @@ Outbox::Outbox(const char* file)
                 id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
                 minutes INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS outbox_uploads (
+                id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+                jpeg BLOB NOT NULL CHECK (length(jpeg) BETWEEN 1 AND 500000),
+                photo_sha256 TEXT NOT NULL
+            );
             CREATE TRIGGER IF NOT EXISTS capture_weighed_offset AFTER INSERT ON outbox
             WHEN json_type(NEW.metadata,'$.weighed_offset_minutes') IS NULL AND
                  strftime('%s',json_extract(NEW.metadata,'$.weighed_at')) IS NOT NULL
@@ -140,9 +146,42 @@ void Outbox::enqueue(const std::string& metadata, const std::string& jpeg)
 
 std::optional<PendingEvent> Outbox::next() const
 {
-    Statement query(db_, "SELECT o.id,event_id,CASE WHEN z.minutes IS NULL THEN metadata ELSE json_insert(metadata,'$.weighed_offset_minutes',z.minutes) END,jpeg FROM outbox o LEFT JOIN outbox_offsets z ON z.id=o.id WHERE state='pending' ORDER BY o.id LIMIT 1");
+    std::int64_t id;
+    std::string source;
+    {
+        Statement pending(db_, R"sql(
+            SELECT o.id, CASE WHEN u.id IS NULL THEN o.jpeg END
+            FROM outbox o LEFT JOIN outbox_uploads u ON u.id=o.id
+            WHERE o.state='pending' ORDER BY o.id LIMIT 1
+        )sql");
+        if (!pending.step()) return std::nullopt;
+        id = pending.integer(0);
+        source = pending.bytes(1);
+    }
+    if (!source.empty()) {
+        const auto jpeg = compressUploadJpeg(source);
+        Statement save(db_, R"sql(
+            INSERT INTO outbox_uploads(id,jpeg,photo_sha256) VALUES (?,?,?)
+            ON CONFLICT(id) DO NOTHING
+        )sql");
+        save.integer(1, id);
+        save.blob(2, jpeg);
+        save.text(3, jpegSha256(jpeg));
+        save.step();
+    }
+    Statement query(db_, R"sql(
+        SELECT o.event_id, json_set(
+            CASE WHEN z.minutes IS NULL THEN o.metadata
+                 ELSE json_insert(o.metadata,'$.weighed_offset_minutes',z.minutes) END,
+            '$.photo_size_bytes',length(u.jpeg),'$.photo_sha256',u.photo_sha256
+        ), u.jpeg
+        FROM outbox o JOIN outbox_uploads u ON u.id=o.id
+        LEFT JOIN outbox_offsets z ON z.id=o.id
+        WHERE o.id=? AND o.state='pending'
+    )sql");
+    query.integer(1, id);
     if (!query.step()) return std::nullopt;
-    return PendingEvent{query.integer(0), query.bytes(1), query.bytes(2), query.bytes(3)};
+    return PendingEvent{id, query.bytes(0), query.bytes(1), query.bytes(2)};
 }
 
 bool Outbox::acknowledge(const PendingEvent& event, const std::string& receipt)

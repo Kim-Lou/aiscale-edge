@@ -1,4 +1,5 @@
 #include "upload.hpp"
+#include "jpeg.hpp"
 #include "outbox.hpp"
 
 #include <curl/curl.h>
@@ -48,6 +49,9 @@ struct CurlRuntime {
 
 UploadResponse upload(const std::string& origin, const std::string& token, const PendingEvent& event)
 {
+    if (event.jpeg.empty() || event.jpeg.size() > maxUploadJpegBytes) {
+        throw std::invalid_argument("upload JPEG must be between 1 and 500000 bytes");
+    }
     static const std::regex allowed(R"((https://[A-Za-z0-9.-]+(:[0-9]+)?|http://127\.0\.0\.1:[0-9]+))");
     static const std::regex tokenFormat("[0-9a-f]{64}");
     if (!std::regex_match(origin, allowed)) throw std::invalid_argument("use an HTTPS origin or a loopback test URL");

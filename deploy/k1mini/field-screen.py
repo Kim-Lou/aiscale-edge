@@ -11,6 +11,9 @@ import shlex
 import socket
 import stat
 import threading
+import time
+
+from device_pairing import heartbeat, pair
 
 import gi
 
@@ -20,7 +23,9 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.1.1"
+DISPLAY_VERSION = "1.1.3"
+HEARTBEAT_SECONDS = 60
+HEARTBEAT_TIMEOUT = 300
 
 
 class FieldScreen(Gtk.Window):
@@ -33,6 +38,10 @@ class FieldScreen(Gtk.Window):
         self.camera_target = None
         self.camera_reachable = None
         self.camera_pending = False
+        self.heartbeat_pending = False
+        self.last_heartbeat = None
+        self.last_heartbeat_sent = None
+        self.heartbeat_rejected = False
         self.timer = 0
         self.scan_buffer = ""
         self.scan_generation = 0
@@ -96,6 +105,8 @@ class FieldScreen(Gtk.Window):
         self.refresh_labels()
         self.reset()
         GLib.timeout_add_seconds(3, self.refresh_diagnostics)
+        GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self.send_heartbeat)
+        self.send_heartbeat()
         self.set_focus(None)
 
     def draw_weight(self, widget, context):
@@ -187,8 +198,51 @@ class FieldScreen(Gtk.Window):
         except (OSError, ValueError, OverflowError):
             pass
         rows.append((tr("摄像头", "Camera"), status, detail))
-        rows.append((tr("云平台", "Cloud"), tr("未接入", "Inactive"), tr("认证心跳未接入", "Authenticated heartbeat inactive")))
+        cloud_connected = None
+        if self.last_heartbeat_sent is not None:
+            cloud_connected = time.monotonic() - self.last_heartbeat_sent < HEARTBEAT_TIMEOUT
+        if self.heartbeat_rejected:
+            cloud_connected = False
+        cloud_status = {
+            None: tr("待连接", "Awaiting connection"),
+            True: tr("已连接", "Connected"),
+            False: tr("未连接", "Disconnected"),
+        }[cloud_connected]
+        rows.append((tr("云平台", "Cloud"), cloud_status, cloud_status))
         return rows
+
+    def send_heartbeat(self):
+        if self.heartbeat_pending or not (self.pref.parent / "device-token").is_file():
+            return True
+
+        self.heartbeat_pending = True
+        threading.Thread(target=self.check_heartbeat, daemon=True).start()
+        return True
+
+    def check_heartbeat(self):
+        sent_at = time.monotonic()
+        receipt = None
+        denied = False
+        try:
+            receipt = heartbeat(self.pref.parent)
+        except urllib.error.HTTPError as error:
+            denied = error.code in (401, 403)
+        except (OSError, ValueError, KeyError):
+            pass
+        GLib.idle_add(self.finish_heartbeat, receipt, denied, sent_at)
+
+    def finish_heartbeat(self, receipt, denied, sent_at):
+        self.heartbeat_pending = False
+        if denied:
+            self.heartbeat_rejected = True
+        if receipt:
+            self.heartbeat_rejected = False
+            self.last_heartbeat_sent = sent_at
+            self.last_heartbeat = datetime.fromisoformat(receipt["last_seen_at"]).astimezone()
+            self.device_id = receipt["device_id"]
+            self.brand.set_text("AIScale Edge     /     " + self.device_id)
+        self.refresh_diagnostics()
+        return False
 
     def probe_camera(self, target):
         try:
@@ -210,6 +264,9 @@ class FieldScreen(Gtk.Window):
             label.set_tooltip_text(detail)
             if title in self.detail_labels:
                 self.detail_labels[title].set_text(detail)
+        heartbeat_label = self.detail_labels.get(self.tr("最后成功心跳", "Last heartbeat"))
+        if heartbeat_label and self.last_heartbeat:
+            heartbeat_label.set_text(self.last_heartbeat.strftime("%Y-%m-%d %H:%M:%S"))
         if "network" in self.detail_labels:
             active = []
             for interface in sorted(Path("/sys/class/net").iterdir()):
@@ -327,6 +384,40 @@ class FieldScreen(Gtk.Window):
         language.append("en", "English")
         language.set_active_id("en" if self.english else "zh")
         grid.attach(language, 1, len(rows), 1, 1)
+        code = Gtk.Entry(visibility=False, placeholder_text=self.tr("一次性配对码", "One-time pairing code"))
+        connect = Gtk.Button(label=self.tr("配对 / 恢复激活", "Pair / resume activation"))
+        status = Gtk.Label(xalign=0)
+        grid.attach(code, 0, len(rows) + 1, 1, 1)
+        grid.attach(connect, 1, len(rows) + 1, 1, 1)
+        grid.attach(status, 0, len(rows) + 2, 2, 1)
+
+        def start_pairing(_button):
+            value = code.get_text().strip()
+            code.set_text("")
+            connect.set_sensitive(False)
+            status.set_text(self.tr("正在配对", "Pairing"))
+            def finish(message, activated):
+                if activated:
+                    self.heartbeat_rejected = False
+                    self.last_heartbeat_sent = None
+                    self.last_heartbeat = None
+                    self.send_heartbeat()
+                if dialog.get_visible():
+                    status.set_text(message)
+                    connect.set_sensitive(True)
+                return False
+            def run():
+                try:
+                    pair(self.pref.parent, value)
+                    message = self.tr("设备凭证已激活", "Device key activated")
+                    activated = True
+                except (OSError, ValueError, KeyError):
+                    activated = False
+                    message = self.tr("配对未完成。可留空重试激活，或申请新配对码。",
+                                       "Pairing incomplete. Leave blank to retry activation, or request a new code.")
+                GLib.idle_add(finish, message, activated)
+            threading.Thread(target=run, daemon=True).start()
+        connect.connect("clicked", start_pairing)
         dialog.show_all()
         dialog.run()
         self.detail_labels.clear()

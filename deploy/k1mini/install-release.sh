@@ -17,7 +17,7 @@ sdk="$store/sdk"
 if [[ "$mode" == full ]]; then
     sudo apt-get update
     sudo apt-get install -y build-essential python3 python3-gi python3-gi-cairo \
-        gir1.2-gtk-3.0 libsqlite3-dev libcurl4-openssl-dev fontconfig fonts-noto-cjk \
+        gir1.2-gtk-3.0 libsqlite3-dev libcurl4-openssl-dev libturbojpeg0-dev libssl-dev fontconfig fonts-noto-cjk \
         wmctrl x11-xserver-utils
     if ! command -v xfce4-session >/dev/null; then
         sudo apt-get install -y xfce4
@@ -45,6 +45,10 @@ if [[ "$mode" == full ]]; then
         cp -R "$stage/sdk" "$store/sdk.new"
         mv -T "$store/sdk.new" "$sdk"
     fi
+fi
+if [[ "$mode" == update ]] && ! dpkg-query -W -f='${db:Status-Status}\n' libturbojpeg0-dev libssl-dev 2>/dev/null | awk '$0 == "installed" { count++ } END { exit count != 2 }'; then
+    sudo apt-get update
+    sudo apt-get install -y libturbojpeg0-dev libssl-dev
 fi
 if [[ ! -r "$sdk/MakeAll/libhcnetsdk.so" ]]; then
     echo 'Install the complete package on this board first.' >&2

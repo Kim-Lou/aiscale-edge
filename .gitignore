@@ -1,2 +1,6 @@
 /build/
 /config/k1mini.conf
+
+.DS_Store
+__pycache__/
+*.py[cod]
