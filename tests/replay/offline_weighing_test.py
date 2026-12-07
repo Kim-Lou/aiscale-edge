@@ -34,8 +34,9 @@ class OfflineWeighingTest(unittest.TestCase):
     def test_hid_duplicate_cloud_qr(self):
         code = "A" * 42 + "_"
         self.assertEqual(normalize_qr_scan(code), code)
-        self.assertEqual(normalize_qr_scan(code * 2), code)
-        for invalid in (code + "B" * 43, code + code[:-1], code * 3, "!" + code[1:]):
+        for count in (2, 3, 11):
+            self.assertEqual(normalize_qr_scan(code * count), code)
+        for invalid in (code + "B" * 43, code + code[:-1], "", "!" + code[1:]):
             with self.assertRaises(ValueError):
                 normalize_qr_scan(invalid)
 
