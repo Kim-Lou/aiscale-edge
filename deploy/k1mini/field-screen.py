@@ -2,8 +2,6 @@
 """Standalone GTK weighing display for K1 MINI bench commissioning."""
 from pathlib import Path
 from datetime import datetime
-import json
-import urllib.request
 import urllib.error
 import hmac
 import platform
@@ -11,9 +9,12 @@ import shlex
 import socket
 import stat
 import threading
+import subprocess
+import sys
 import time
 
 from device_pairing import heartbeat, pair
+from offline_weighing import Weighing, timestamp
 
 import gi
 
@@ -23,7 +24,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.1.3"
+DISPLAY_VERSION = "1.2.0"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -50,6 +51,9 @@ class FieldScreen(Gtk.Window):
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(layout)
         self.pref = Path(GLib.get_user_config_dir()) / "aiscale-edge" / "display-language"
+        data = Path(GLib.get_user_data_dir()) / "aiscale-edge" / "weighing"
+        self.weighing = Weighing(self.pref.parent, data, Path(__file__).resolve().parents[2])
+        self.sync_pending = False
         id_file = self.pref.parent / "device-id"
         self.device_id = id_file.read_text().strip() if id_file.is_file() else "—"
         self.english = self.pref.is_file() and self.pref.read_text().strip() == "en"
@@ -106,6 +110,8 @@ class FieldScreen(Gtk.Window):
         self.reset()
         GLib.timeout_add_seconds(3, self.refresh_diagnostics)
         GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self.send_heartbeat)
+        GLib.timeout_add_seconds(5, self.background_sync)
+        self.background_sync()
         self.send_heartbeat()
         self.set_focus(None)
 
@@ -463,30 +469,69 @@ class FieldScreen(Gtk.Window):
         threading.Thread(target=self.verify_scan, args=(code, self.scan_generation), daemon=True).start()
         return False
 
-    def verify_scan(self, code, generation):
-        person, message = "", "云平台连接失败，请重扫"
-        try:
-            base = (self.pref.parent / "cloud-url").read_text().strip().rstrip("/")
-            token = (self.pref.parent / "device-token").read_text().strip()
-            request = urllib.request.Request(base + "/api/v2/device/verify-qr",
-                data=json.dumps({"code": code}).encode(), headers={
-                    "Content-Type": "application/json", "Authorization": "Bearer " + token})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                person = json.load(response)["person"]
-            if not isinstance(person, str) or not person.strip():
-                raise ValueError("invalid response")
-            message = "扫码成功，请称重"
-        except urllib.error.HTTPError as error:
-            message = {401:"设备凭证异常", 403:"二维码无效或未授权"}.get(error.code, message)
-        except (OSError, ValueError, KeyError):
-            person = ""
-        GLib.idle_add(self.scan_verified, generation, person, message)
+    def background_sync(self):
+        if not self.sync_pending and (self.pref.parent / "device-token").is_file():
+            self.sync_pending = True
+            threading.Thread(target=self.sync_weighing, daemon=True).start()
+        return True
 
-    def scan_verified(self, generation, person, message):
+    def sync_weighing(self):
+        try:
+            self.weighing.refresh()
+        except (OSError, ValueError, KeyError) as error:
+            print(f"QR snapshot unavailable: {type(error).__name__}", file=sys.stderr)
+        else:
+            try:
+                self.weighing.sync()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                print(f"Outbox sync unavailable: {error}", file=sys.stderr)
+        finally:
+            GLib.idle_add(self.sync_finished)
+
+    def sync_finished(self):
+        self.sync_pending = False
+        return False
+
+    def verify_scan(self, code, generation):
+        scanned_at = timestamp()
+        try:
+            identity, mode = self.weighing.verify(code)
+        except urllib.error.HTTPError as error:
+            message = {401: "设备凭证异常", 403: "二维码无效或未授权"}.get(
+                error.code, "云平台连接失败，请重扫")
+            GLib.idle_add(self.weighing_failed, generation, message)
+            return
+        except (OSError, ValueError, KeyError):
+            GLib.idle_add(self.weighing_failed, generation, "云平台连接失败，请重扫")
+            return
+        GLib.idle_add(self.weighing_started, generation, identity["person"])
+        try:
+            grams = self.weighing.record(identity, mode, scanned_at,
+                                         lambda: generation != self.scan_generation)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"Weighing failed: {type(error).__name__}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "采集失败，请检查秤和相机后重扫")
+            return
+        GLib.idle_add(self.weighing_saved, generation, grams)
+
+    def weighing_started(self, generation, person):
         if generation == self.scan_generation:
             self.person = person
-            self.stage = "weighing" if person else "idle"
+            self.stage = "weighing"
+            self.display("0.00", "正在称重，请勿移动物品")
+        return False
+
+    def weighing_failed(self, generation, message):
+        if generation == self.scan_generation:
+            self.stage = "idle"
             self.display("0.00", message)
+        return False
+
+    def weighing_saved(self, generation, grams):
+        if generation == self.scan_generation:
+            self.stage = "done"
+            self.display(f"{grams / 1000:.3f}", "已保存到本机，联网自动补传")
+            self.background_sync()
         return False
 
     def key_pressed(self, window, event):
@@ -494,9 +539,10 @@ class FieldScreen(Gtk.Window):
             self.settings()
             return True
         if event.keyval == Gdk.KEY_Escape:
-            self.reset()
+            if self.stage not in {"checking", "weighing"}:
+                self.reset()
             return True
-        if self.stage == "checking":
+        if self.stage in {"checking", "weighing", "done"}:
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Tab):
             if not self.scan_buffer:

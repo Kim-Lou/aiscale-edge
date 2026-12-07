@@ -18,13 +18,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def post(origin, endpoint, payload, token=None):
+def post(origin, endpoint, payload, token=None, *, limit=4096):
     headers = {"Content-Type": "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
     request = urllib.request.Request(origin + endpoint, json.dumps(payload).encode(), headers)
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=10) as response:
-        return json.loads(response.read(4096))
+        payload = response.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("Cloud response exceeds size limit")
+        return json.loads(payload)
 
 
 def save_pending(path, token):
