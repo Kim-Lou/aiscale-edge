@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/k1mini"))
-from offline_weighing import Weighing
+from offline_weighing import Weighing, normalize_qr_scan
 
 
 class OfflineWeighingTest(unittest.TestCase):
@@ -30,6 +30,14 @@ class OfflineWeighingTest(unittest.TestCase):
     def refresh(self, snapshot):
         with patch("offline_weighing.post", return_value=snapshot):
             self.edge.refresh()
+
+    def test_hid_duplicate_cloud_qr(self):
+        code = "A" * 42 + "_"
+        self.assertEqual(normalize_qr_scan(code), code)
+        self.assertEqual(normalize_qr_scan(code * 2), code)
+        for invalid in (code + "B" * 43, code + code[:-1], code * 3, "!" + code[1:]):
+            with self.assertRaises(ValueError):
+                normalize_qr_scan(invalid)
 
     def test_offline_restart_and_revocation(self):
         self.refresh(self.snapshot)

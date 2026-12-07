@@ -14,7 +14,7 @@ import sys
 import time
 
 from device_pairing import heartbeat, pair
-from offline_weighing import Weighing, timestamp
+from offline_weighing import Weighing, normalize_qr_scan, timestamp
 
 import gi
 
@@ -24,7 +24,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.2.0"
+DISPLAY_VERSION = "1.2.1"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -494,6 +494,12 @@ class FieldScreen(Gtk.Window):
 
     def verify_scan(self, code, generation):
         scanned_at = timestamp()
+        try:
+            code = normalize_qr_scan(code)
+        except ValueError:
+            print(f"Rejected QR input: length={len(code)}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "扫码输入不完整，请重扫")
+            return
         try:
             identity, mode = self.weighing.verify(code)
         except urllib.error.HTTPError as error:

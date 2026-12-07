@@ -199,3 +199,12 @@ class Weighing:
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def normalize_qr_scan(value):
+    """Accept a single cloud QR or two identical frames from one HID burst."""
+    if len(value) == 86 and value[:43] == value[43:]:
+        value = value[:43]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", value):
+        raise ValueError("invalid QR scan")
+    return value
