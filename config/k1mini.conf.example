@@ -14,9 +14,14 @@ SCALE_UNIT=''
 SCALE_FUNCTION=''
 SCALE_START=''
 SCALE_COUNT=''
+SCALE_CALIBRATION_REVISION='' # Optional identifier for the current calibration record
 
 CAMERA_HOST=''
 CAMERA_PORT=''
 CAMERA_CHANNEL=''
 CAMERA_USER=''
 CAPTURE_DIR=''
+
+# Optional absolute executable path; requires matching camera-binding.json.
+# Uses its fresh successful JPEG receipt; helper must finish within 65 seconds.
+CAMERA_CAPTURE_HELPER=''

@@ -1,0 +1,76 @@
+#!/bin/bash
+# Dedicated binding: scale001 / end1 / b0:ff:0d:55:dd:87.
+set -euo pipefail
+umask 077
+[[ $(hostname) == scale001 ]] || { echo 'Wrong host: expected scale001' >&2; exit 2; }
+host=192.168.1.64
+iface=end1
+mac=b0:ff:0d:55:dd:87
+config="$HOME/.config/aiscale-edge"
+exec 9>"$config/camera-capture.lock"
+flock -n 9 || { echo 'Camera capture already running' >&2; exit 6; }
+mkdir -p "$HOME/aiscale-captures"
+run=$(mktemp -d "$HOME/aiscale-captures/capture-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
+result=failed
+finish() {
+    rc=$?
+    unset AISCALE_CAMERA_PASSWORD
+    printf '%s %s %s %s\n' "$host" 8000 "$result" "$(date +%s)" > "$run/state"
+    cp "$run/state" "$config/camera-capture.state.tmp.$$"
+    mv "$config/camera-capture.state.tmp.$$" "$config/camera-capture.state"
+    printf 'result=%s exit=%s directory=%s\n' "$result" "$rc" "$run"
+}
+trap finish EXIT
+date -u +%Y-%m-%dT%H:%M:%SZ > "$run/host-time.txt"
+ip route get "$host" > "$run/route.txt"
+grep -Eq 'dev end1 .*src 192\.168\.1\.63( |$)' "$run/route.txt" || { echo 'Camera route mismatch' >&2; exit 3; }
+ping -c 1 -W 2 "$host" > "$run/ping.txt"
+ip neigh show "$host" dev "$iface" > "$run/neighbor.txt"
+grep -qi "lladdr $mac " "$run/neighbor.txt" || { echo 'Camera MAC mismatch' >&2; exit 4; }
+password="$config/camera-password"
+[[ -f $password && ! -L $password && -O $password && $(stat -c %a "$password") == 600 ]] || { echo 'Password file must be owned by this user, regular, mode 600' >&2; exit 5; }
+export AISCALE_CAMERA_USER=admin
+export AISCALE_CAMERA_PASSWORD="$(cat "$password")"
+export HCNET_LIB_DIR="$HOME/HCnetARM/HCNetSDKV6.1.11.30_build20260805_ArmLinux64/MakeAll"
+export LD_LIBRARY_PATH="$HCNET_LIB_DIR:$HCNET_LIB_DIR/HCNetSDKCom"
+capture_started=$(date +%s%N)
+if timeout 10s python3 - "$run/capture.jpg" > "$run/http.log" 2>&1 <<'PY'
+import os, sys, time, urllib.request
+from pathlib import Path
+started = time.monotonic()
+url = 'http://192.168.1.64/ISAPI/Streaming/channels/101/picture'
+passwords = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+passwords.add_password(None, url, os.environ['AISCALE_CAMERA_USER'], os.environ['AISCALE_CAMERA_PASSWORD'])
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPDigestAuthHandler(passwords))
+with opener.open(url, timeout=5) as response:
+    data = response.read(20 * 1024 * 1024 + 1)
+if len(data) > 20 * 1024 * 1024 or not (data.startswith(b'\xff\xd8') and data.endswith(b'\xff\xd9')):
+    raise RuntimeError('Invalid or oversized JPEG response')
+path = Path(sys.argv[1])
+temporary = path.with_suffix('.tmp')
+temporary.write_bytes(data)
+temporary.replace(path)
+print(f"http_seconds={time.monotonic() - started:.3f} jpeg_bytes={len(data)}")
+PY
+then
+    echo http > "$run/method.txt"
+else
+    http_rc=$?
+    printf 'HTTP failed (exit %s), trying SDK snapshot\n' "$http_rc" >&2
+    printf '%s\n' "$http_rc" > "$run/http-exit.txt"
+    if timeout 30s "$HOME/aiscale-edge/build/hcnet-probe" "$host" 8000 1 "$run/capture.jpg" > "$run/sdk.log" 2>&1; then
+        echo sdk > "$run/method.txt"
+    else
+        sdk_rc=$?
+        printf '%s\n' "$sdk_rc" > "$run/sdk-exit.txt"
+        exit "$sdk_rc"
+    fi
+fi
+capture_finished=$(date +%s%N)
+printf '%s\n' "$(( (capture_finished - capture_started) / 1000000 ))" > "$run/capture-ms.txt"
+
+unset AISCALE_CAMERA_PASSWORD
+test -s "$run/capture.jpg"
+result=ok
+printf '%s\n' "$run/capture.jpg" > "$config/camera-last-photo.tmp.$$"
+mv "$config/camera-last-photo.tmp.$$" "$config/camera-last-photo"

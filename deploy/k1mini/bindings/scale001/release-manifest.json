@@ -1,0 +1,43 @@
+{
+  "version": "1.3.17",
+  "target": "scale001",
+  "confirmed_date": "2026-12-10",
+  "release": "/home/kickpi/.local/share/aiscale-edge/releases/screen-1.3.17-prompts",
+  "rollback": "/home/kickpi/.local/share/aiscale-edge/releases/screen-1.3.16-local-success",
+  "status": "user-confirmed baseline; deployed hashes verified",
+  "sha256": {
+    "deploy/k1mini/field-screen.py": "7a2bee82fd776b96ec324c39dc9f2da566108219e7dacac1f872a79b10c8de85",
+    "deploy/k1mini/offline_weighing.py": "dbbd9583513785cfcf4147dd77fab9d697660ee38ec301d4420d0ac95c923950",
+    "deploy/k1mini/network_indicator.py": "ccf76edcb78984ab884fc6d396a84d0e8b87ad19402fe5974ff664a978270a4b",
+    "deploy/k1mini/bindings/scale001/aiscale-camera-snapshot": "06d488509cfc875dbd44828555efb035d4cc3d6ea700c7fa6bb41e4df34752ef"
+  },
+  "flow": [
+    "PLACE BIN",
+    "SCAN CODE",
+    "VERIFYING",
+    "PLEASE WAIT",
+    "SUCCESS",
+    "REMOVE BIN"
+  ],
+  "identity_failure": [
+    "ACCESS DENIED",
+    "SCAN AGAIN"
+  ],
+  "rules": {
+    "bin_present_g_gt": 1000,
+    "reset_g_lte": 1000,
+    "identity_error_seconds": 3,
+    "success_seconds_before_remove": 2,
+    "display_weight_after": "local metadata and JPEG commit",
+    "upload": "persistent background queue",
+    "capture_order": [
+      "HTTP",
+      "SDK"
+    ]
+  },
+  "limitations": [
+    "SDK fallback can time out",
+    "USB 4G module not yet present for hardware classification verification",
+    "Latest prompt version has automated tests and startup verification; no new end-to-end transaction created for this freeze"
+  ]
+}

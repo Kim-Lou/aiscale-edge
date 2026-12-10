@@ -23,9 +23,25 @@ std::string readFile(const char* path, std::size_t limit)
     return data;
 }
 
-const char* token()
+std::string token()
 {
+    auto tokenPath = std::getenv("AISCALE_DEVICE_TOKEN_FILE");
+    if (tokenPath) {
+        auto value = readFile(tokenPath, 128);
+        value.erase(value.find_last_not_of("\r\n") + 1);
+        return value;
+    }
     const auto* value = std::getenv("AISCALE_DEVICE_TOKEN");
+    if (!value) {
+        const auto* config = std::getenv("XDG_CONFIG_HOME");
+        const auto* home = std::getenv("HOME");
+        if (config || home) {
+            const auto base = config ? std::string(config) : std::string(home) + "/.config";
+            auto stored = readFile((base + "/aiscale-edge/device-token").c_str(), 128);
+            stored.erase(stored.find_last_not_of("\r\n") + 1);
+            return stored;
+        }
+    }
     if (!value) throw std::invalid_argument("AISCALE_DEVICE_TOKEN required");
     return value;
 }

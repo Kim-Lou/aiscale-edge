@@ -2,8 +2,6 @@
 """Standalone GTK weighing display for K1 MINI bench commissioning."""
 from pathlib import Path
 from datetime import datetime
-import json
-import urllib.request
 import urllib.error
 import hmac
 import platform
@@ -11,6 +9,14 @@ import shlex
 import socket
 import stat
 import threading
+import subprocess
+import sys
+import time
+
+from device_pairing import heartbeat, pair, cloud_origin
+from urllib.parse import urlsplit
+from network_indicator import uplink_label
+from offline_weighing import Weighing, normalize_qr_scan, timestamp
 
 import gi
 
@@ -20,40 +26,67 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.1.1"
+DISPLAY_VERSION = "1.3.17"
+HEARTBEAT_SECONDS = 60
+HEARTBEAT_TIMEOUT = 300
 
 
 class FieldScreen(Gtk.Window):
     def __init__(self):
-        super().__init__(title="AIScale Edge · 独立称重屏")
+        super().__init__(title="AIScale")
         self.set_default_size(900, 500)
+        self.set_decorated(False)
         self.fullscreen()
         self.connect("destroy", Gtk.main_quit)
+        self.connect("realize", self.hide_pointer)
         self.connect("key-press-event", self.key_pressed)
         self.camera_target = None
         self.camera_reachable = None
         self.camera_pending = False
+        self.network_pending = False
+        self.network_state = "unknown"
+        self.heartbeat_pending = False
+        self.last_heartbeat = None
+        self.last_heartbeat_sent = None
+        self.heartbeat_rejected = False
         self.timer = 0
         self.scan_buffer = ""
         self.scan_generation = 0
         self.person = ""
         self.stage = "idle"
+        self.presence_pending = False
+        self.has_load = False
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(layout)
         self.pref = Path(GLib.get_user_config_dir()) / "aiscale-edge" / "display-language"
+        data = Path(GLib.get_user_data_dir()) / "aiscale-edge" / "weighing"
+        self.weighing = Weighing(self.pref.parent, data, Path(__file__).resolve().parents[2])
+        self.sync_pending = False
         id_file = self.pref.parent / "device-id"
         self.device_id = id_file.read_text().strip() if id_file.is_file() else "—"
         self.english = self.pref.is_file() and self.pref.read_text().strip() == "en"
         header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         header.set_name("header")
-        title_row = Gtk.Box(spacing=12)
+        title_row = Gtk.Box(spacing=10)
         header.pack_start(title_row, False, False, 0)
+        left = Gtk.Box(spacing=10)
+        right = Gtk.Box()
+        title_row.pack_start(left, False, False, 0)
+        title_row.pack_end(right, False, False, 0)
+        sides = Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL)
+        sides.add_widget(left)
+        sides.add_widget(right)
         self.brand = Gtk.Label()
         self.brand.set_xalign(0)
         self.brand.set_ellipsize(Pango.EllipsizeMode.END)
-        title_row.pack_start(self.brand, True, True, 0)
-        self.status_strip = Gtk.Box(spacing=8, homogeneous=True)
-        header.pack_start(self.status_strip, False, False, 0)
+        self.brand.set_max_width_chars(18)
+        left.pack_start(self.brand, False, False, 0)
+        version_label = Gtk.Label(label=f"v{DISPLAY_VERSION}")
+        left.pack_start(version_label, False, False, 0)
+        self.status_strip = Gtk.Box(spacing=10)
+        center = Gtk.Box(spacing=14)
+        center.pack_start(self.status_strip, False, False, 0)
+        title_row.set_center_widget(center)
         self.status_labels = []
         self.detail_labels = {}
         for icon in ("accessories-calculator-symbolic", "edit-find-symbolic",
@@ -66,29 +99,32 @@ class FieldScreen(Gtk.Window):
             group.pack_start(label, True, True, 0)
             self.status_strip.pack_start(group, True, True, 0)
             self.status_labels.append(label)
+        self.network_label = Gtk.Label(label="NET ?")
+        center.pack_start(self.network_label, False, False, 0)
         self.settings_button = Gtk.Button()
         self.settings_button.connect("clicked", self.settings)
-        title_row.pack_end(self.settings_button, False, False, 0)
-        version_label = Gtk.Label(label=f"v{DISPLAY_VERSION}")
-        title_row.pack_end(version_label, False, False, 0)
+        right.pack_end(self.settings_button, False, False, 0)
+
         layout.pack_start(header, False, False, 0)
         self.weight = Gtk.DrawingArea()
         self.weight.set_name("weight")
         self.weight.connect("draw", self.draw_weight)
+        self.weight.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.weight.connect("button-press-event", self.advance_prompt)
         layout.pack_start(self.weight, True, True, 0)
         self.prompt = Gtk.Label()
         self.prompt.set_name("prompt")
         self.prompt.set_line_wrap(True)
         self.prompt.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
         self.prompt.set_justify(Gtk.Justification.CENTER)
-        layout.pack_start(self.prompt, False, False, 0)
+        # Status is rendered at full size on the main canvas.
         self.footer = Gtk.Label()
         self.footer.set_name("footer")
-        layout.pack_start(self.footer, False, False, 0)
+        # No footer on the operator screen.
         css = Gtk.CssProvider()
         css.load_from_data(b"""
           window { background: white; color: black; }
-          #header { background: black; color: white; padding: 8px 12px; font: bold 16px sans-serif; }
+          #header { background: black; color: white; padding: 8px; font: bold 16px sans-serif; }
           #prompt { font: bold 28px sans-serif; padding: 8px 12px; }
           #footer { background: #ededed; padding: 8px; font: 16px sans-serif; }
         """)
@@ -96,35 +132,117 @@ class FieldScreen(Gtk.Window):
         self.refresh_labels()
         self.reset()
         GLib.timeout_add_seconds(3, self.refresh_diagnostics)
+        GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self.send_heartbeat)
+        GLib.timeout_add_seconds(5, self.background_sync)
+        GLib.timeout_add(750, self.poll_presence)
+        self.poll_presence()
+        self.background_sync()
+        self.send_heartbeat()
+        GLib.timeout_add_seconds(15, self.check_network)
+        self.check_network()
         self.set_focus(None)
+
+    def hide_pointer(self, widget):
+        window = widget.get_window()
+        if window:
+            window.set_cursor(Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR))
 
     def draw_weight(self, widget, context):
         width = widget.get_allocated_width()
         height = widget.get_allocated_height()
-        # Measure the digits and unit together, including the system's fallback font.
-        text = widget.create_pango_layout("")
-        reading = GLib.markup_escape_text(self.reading)
-        text.set_markup(
-            f'<span font_family="DS-Digital" weight="bold" size="102400">{reading}</span>'
-            '<span font_family="sans-serif" size="25600"> kg</span>', -1)
-        _, bounds = text.get_pixel_extents()
-        if bounds.width <= 0 or bounds.height <= 0:
-            return
-        scale = min(width * 0.78 / bounds.width, height * 0.72 / bounds.height)
-        context.save()
-        context.translate((width - bounds.width * scale) / 2,
-                          (height - bounds.height * scale) / 2)
-        context.scale(scale, scale)
-        context.move_to(-bounds.x, -bounds.y)
-        PangoCairo.show_layout(context, text)
-        context.restore()
+        def paint(value, y, area_height, color, family="DejaVu Sans"):
+            text = widget.create_pango_layout(value)
+            text.set_alignment(Pango.Alignment.CENTER)
+            text.set_font_description(Pango.FontDescription(f"{family} Bold 100"))
+            _, bounds = text.get_pixel_extents()
+            if not bounds.width or not bounds.height:
+                return
+            scale = min(width * .9 / bounds.width, area_height * .78 / bounds.height)
+            context.save()
+            context.set_source_rgb(*color)
+            context.translate((width - bounds.width * scale) / 2,
+                              y + (area_height - bounds.height * scale) / 2)
+            context.scale(scale, scale)
+            context.move_to(-bounds.x, -bounds.y)
+            PangoCairo.show_layout(context, text)
+            context.restore()
+        error = self.stage in {"invalid", "error"}
+        color = (.75, .08, .08) if error else (0, 0, 0)
+        has_weight = bool(self.reading) and self.stage == "success"
+        if has_weight:
+            paint(self.instruction, 0, height * .14, color)
+            digits = widget.create_pango_layout(self.reading)
+            digits.set_font_description(Pango.FontDescription("DS-Digital Bold 100"))
+            unit = widget.create_pango_layout("kg")
+            unit.set_font_description(Pango.FontDescription("DejaVu Sans Bold 26"))
+            _, number_bounds = digits.get_pixel_extents()
+            _, unit_bounds = unit.get_pixel_extents()
+            gap = 12
+            group_width = number_bounds.width + gap + unit_bounds.width
+            group_height = max(number_bounds.height, unit_bounds.height)
+            if group_width <= 0 or group_height <= 0:
+                return
+            scale = min(width * .9 / group_width, height * .86 * .78 / group_height)
+            context.save()
+            context.set_source_rgb(0, 0, 0)
+            context.translate((width - group_width * scale) / 2,
+                              height * .14 + (height * .86 - group_height * scale) / 2)
+            context.scale(scale, scale)
+            context.move_to(-number_bounds.x, group_height - number_bounds.height - number_bounds.y)
+            PangoCairo.show_layout(context, digits)
+            context.move_to(number_bounds.width + gap - unit_bounds.x,
+                            group_height - unit_bounds.height - unit_bounds.y)
+            PangoCairo.show_layout(context, unit)
+            context.restore()
+        else:
+            paint(self.instruction, 0, height, color)
+
+    def advance_prompt(self, widget, event):
+        if self.stage in {"invalid", "error"}:
+            self.retry_ready(self.scan_generation)
+        return True
+
+    def poll_presence(self):
+        if not self.presence_pending and self.stage in {"idle", "ready", "success"} and not self.scan_buffer:
+            self.presence_pending = True
+            generation = self.scan_generation
+            threading.Thread(target=self.read_presence, args=(generation,), daemon=True).start()
+        return True
+
+    def read_presence(self, generation):
+        try:
+            grams = self.weighing.presence_grams()
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+            grams = None
+        GLib.idle_add(self.presence_finished, generation, grams)
+
+    def presence_finished(self, generation, grams):
+        self.presence_pending = False
+        if generation != self.scan_generation or self.stage not in {"idle", "ready", "success"} or self.scan_buffer:
+            return False
+        self.has_load = grams is not None and grams > 1000
+        if self.stage == "success":
+            if grams is not None and grams <= 1000:
+                self.reset()
+        else:
+            self.stage = "ready" if self.has_load else "idle"
+            self.display("", "SCAN CODE" if self.has_load else "PLACE BIN")
+        return False
+
+    def retry_ready(self, generation):
+        if generation == self.scan_generation and self.stage in {"invalid", "error"}:
+            self.stage = "ready" if self.has_load else "idle"
+            self.display("", "SCAN CODE" if self.has_load else "PLACE BIN")
+            self.poll_presence()
+        return False
 
     def tr(self, zh, en):
         return en if self.english else zh
 
     def refresh_labels(self):
-        self.brand.set_text("AIScale Edge     /     " + self.device_id)
-        self.settings_button.set_label(self.tr("设置  F2", "Settings  F2"))
+        self.brand.set_text(self.device_id)
+        self.brand.set_tooltip_text(self.device_id)
+        self.settings_button.set_label(self.tr("设置", "Settings"))
         self.footer.set_text(self.tr("请使用扫码器 · Esc 清台", "Scan a QR code · Esc to clear"))
         self.refresh_diagnostics()
 
@@ -187,8 +305,92 @@ class FieldScreen(Gtk.Window):
         except (OSError, ValueError, OverflowError):
             pass
         rows.append((tr("摄像头", "Camera"), status, detail))
-        rows.append((tr("云平台", "Cloud"), tr("未接入", "Inactive"), tr("认证心跳未接入", "Authenticated heartbeat inactive")))
+        cloud_connected = None
+        if self.last_heartbeat_sent is not None:
+            cloud_connected = time.monotonic() - self.last_heartbeat_sent < HEARTBEAT_TIMEOUT
+        if self.heartbeat_rejected:
+            cloud_connected = False
+        cloud_status = {
+            None: tr("待连接", "Awaiting connection"),
+            True: tr("已连接", "Connected"),
+            False: tr("未连接", "Disconnected"),
+        }[cloud_connected]
+        rows.append((tr("云平台", "Cloud"), cloud_status, cloud_status))
         return rows
+
+    def check_network(self):
+        if not self.network_pending:
+            self.network_pending = True
+            threading.Thread(target=self.probe_network, daemon=True).start()
+        return True
+
+    def probe_network(self):
+        state = "unknown"
+        try:
+            result = subprocess.run(["nmcli", "-t", "networking", "connectivity", "check"],
+                                    capture_output=True, text=True, timeout=6)
+            value = result.stdout.strip()
+            state = {"full": "online", "none": "offline", "limited": "local",
+                     "portal": "portal"}.get(value, "unknown")
+            if state == "unknown":
+                # An external TCP endpoint checks Internet reachability, not cloud login.
+                try:
+                    endpoint = urlsplit(cloud_origin(self.pref.parent))
+                    with socket.create_connection((endpoint.hostname, endpoint.port or 443), timeout=2):
+                        state = "online"
+                except (OSError, ValueError):
+                    pass  # Failed single-endpoint checks cannot prove no Internet.
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            label = uplink_label(self.pref.parent)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            label = None
+        GLib.idle_add(self.finish_network, state, label)
+
+    def finish_network(self, state, label=None):
+        self.network_pending = False
+        self.network_state = state
+        text = {"online": "NET ON", "offline": "NET OFF", "local": "NET LOCAL",
+                "portal": "NET LOGIN", "unknown": "NET ?"}[state]
+        self.network_label.set_text(label if state == "online" and label else
+                                    (label + " ?" if label else text))
+        self.network_label.set_tooltip_text("Internet: " + state + "; uplink display priority LAN > WIFI > 4G; routing unchanged")
+        return False
+
+    def send_heartbeat(self):
+        if self.heartbeat_pending or not (self.pref.parent / "device-token").is_file():
+            return True
+
+        self.heartbeat_pending = True
+        threading.Thread(target=self.check_heartbeat, daemon=True).start()
+        return True
+
+    def check_heartbeat(self):
+        sent_at = time.monotonic()
+        receipt = None
+        denied = False
+        try:
+            receipt = heartbeat(self.pref.parent)
+        except urllib.error.HTTPError as error:
+            denied = error.code in (401, 403)
+        except (OSError, ValueError, KeyError):
+            pass
+        GLib.idle_add(self.finish_heartbeat, receipt, denied, sent_at)
+
+    def finish_heartbeat(self, receipt, denied, sent_at):
+        self.heartbeat_pending = False
+        if denied:
+            self.heartbeat_rejected = True
+        if receipt:
+            self.heartbeat_rejected = False
+            self.last_heartbeat_sent = sent_at
+            self.last_heartbeat = datetime.fromisoformat(receipt["last_seen_at"]).astimezone()
+            self.device_id = receipt["device_id"]
+            self.brand.set_text(self.device_id)
+            self.brand.set_tooltip_text(self.device_id)
+        self.refresh_diagnostics()
+        return False
 
     def probe_camera(self, target):
         try:
@@ -205,11 +407,18 @@ class FieldScreen(Gtk.Window):
         return False
 
     def refresh_diagnostics(self):
-        for label, (title, status, detail) in zip(self.status_labels, self.diagnostic_rows()):
-            label.set_text(title + " " + status)
+        for index, (label, (title, status, detail)) in enumerate(zip(self.status_labels, self.diagnostic_rows())):
+            good = status in {"端口就绪", "USB 已接入", "可达", "已验证", "已连接",
+                              "Port present", "USB present", "Reachable", "Verified", "Connected"}
+            pending = status in {"待连接", "检测中", "Awaiting connection", "Checking"}
+            names = ("秤", "扫码", "相机", "云端") if not self.english else ("Scale", "Scan", "Cam", "Cloud")
+            label.set_text(names[index] + (" ✓" if good else " …" if pending else " ×"))
             label.set_tooltip_text(detail)
             if title in self.detail_labels:
                 self.detail_labels[title].set_text(detail)
+        heartbeat_label = self.detail_labels.get(self.tr("最后成功心跳", "Last heartbeat"))
+        if heartbeat_label and self.last_heartbeat:
+            heartbeat_label.set_text(self.last_heartbeat.strftime("%Y-%m-%d %H:%M:%S"))
         if "network" in self.detail_labels:
             active = []
             for interface in sorted(Path("/sys/class/net").iterdir()):
@@ -327,6 +536,40 @@ class FieldScreen(Gtk.Window):
         language.append("en", "English")
         language.set_active_id("en" if self.english else "zh")
         grid.attach(language, 1, len(rows), 1, 1)
+        code = Gtk.Entry(visibility=False, placeholder_text=self.tr("一次性配对码", "One-time pairing code"))
+        connect = Gtk.Button(label=self.tr("配对 / 恢复激活", "Pair / resume activation"))
+        status = Gtk.Label(xalign=0)
+        grid.attach(code, 0, len(rows) + 1, 1, 1)
+        grid.attach(connect, 1, len(rows) + 1, 1, 1)
+        grid.attach(status, 0, len(rows) + 2, 2, 1)
+
+        def start_pairing(_button):
+            value = code.get_text().strip()
+            code.set_text("")
+            connect.set_sensitive(False)
+            status.set_text(self.tr("正在配对", "Pairing"))
+            def finish(message, activated):
+                if activated:
+                    self.heartbeat_rejected = False
+                    self.last_heartbeat_sent = None
+                    self.last_heartbeat = None
+                    self.send_heartbeat()
+                if dialog.get_visible():
+                    status.set_text(message)
+                    connect.set_sensitive(True)
+                return False
+            def run():
+                try:
+                    pair(self.pref.parent, value)
+                    message = self.tr("设备凭证已激活", "Device key activated")
+                    activated = True
+                except (OSError, ValueError, KeyError):
+                    activated = False
+                    message = self.tr("配对未完成。可留空重试激活，或申请新配对码。",
+                                       "Pairing incomplete. Leave blank to retry activation, or request a new code.")
+                GLib.idle_add(finish, message, activated)
+            threading.Thread(target=run, daemon=True).start()
+        connect.connect("clicked", start_pairing)
         dialog.show_all()
         dialog.run()
         self.detail_labels.clear()
@@ -341,14 +584,7 @@ class FieldScreen(Gtk.Window):
     def display(self, reading, instruction):
         self.reading, self.instruction = reading, instruction
         self.weight.queue_draw()
-        prompts = {"请扫码开始称重": "Scan to start weighing", "扫码成功，请称重": "Scan accepted. Place item on scale.",
-                   "正在称重，请勿移动物品": "Weighing. Keep the item still.", "重量已锁定": "Weight locked",
-                   "称重完成，请移走物品": "Weighing complete. Remove item."}
-        prompts.update({"正在核验二维码": "Verifying QR code", "二维码无效或未授权": "QR invalid or not assigned",
-                        "云平台连接失败，请重扫": "Cloud unavailable. Scan again.",
-                        "设备凭证异常": "Device credential error"})
-        text = self.tr(instruction, prompts.get(instruction, instruction))
-        self.prompt.set_text((self.person + " · " if self.person else "") + text)
+        self.prompt.set_text(instruction)
 
     def reset(self):
         if self.timer:
@@ -358,54 +594,121 @@ class FieldScreen(Gtk.Window):
         self.scan_buffer = ""
         self.person = ""
         self.stage = "idle"
-        self.display("0.00", "请扫码开始称重")
+        self.current_event_id = None
+        self.display("", "PLACE BIN")
 
     def submit_scan(self):
         self.timer = 0
         code, self.scan_buffer = self.scan_buffer, ""
         if not code:
             return False
+        if not self.has_load:
+            self.stage = "idle"
+            self.display("", "PLACE BIN")
+            return False
+        if self.stage not in {"idle", "ready", "invalid", "error"}:
+            return False
         self.stage = "checking"
         self.scan_generation += 1
         self.person = ""
-        self.display("0.00", "正在核验二维码")
+        self.display("", "VERIFYING")
         threading.Thread(target=self.verify_scan, args=(code, self.scan_generation), daemon=True).start()
         return False
 
-    def verify_scan(self, code, generation):
-        person, message = "", "云平台连接失败，请重扫"
-        try:
-            base = (self.pref.parent / "cloud-url").read_text().strip().rstrip("/")
-            token = (self.pref.parent / "device-token").read_text().strip()
-            request = urllib.request.Request(base + "/api/v2/device/verify-qr",
-                data=json.dumps({"code": code}).encode(), headers={
-                    "Content-Type": "application/json", "Authorization": "Bearer " + token})
-            with urllib.request.urlopen(request, timeout=5) as response:
-                person = json.load(response)["person"]
-            if not isinstance(person, str) or not person.strip():
-                raise ValueError("invalid response")
-            message = "扫码成功，请称重"
-        except urllib.error.HTTPError as error:
-            message = {401:"设备凭证异常", 403:"二维码无效或未授权"}.get(error.code, message)
-        except (OSError, ValueError, KeyError):
-            person = ""
-        GLib.idle_add(self.scan_verified, generation, person, message)
+    def background_sync(self):
+        if not self.sync_pending and (self.pref.parent / "device-token").is_file():
+            self.sync_pending = True
+            threading.Thread(target=self.sync_weighing, daemon=True).start()
+        return True
 
-    def scan_verified(self, generation, person, message):
+    def sync_weighing(self):
+        # Queue upload is independent of QR-cache refresh and the operator screen.
+        try:
+            self.weighing.sync()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Outbox sync unavailable: {error}", file=sys.stderr)
+        try:
+            self.weighing.refresh()
+        except (OSError, ValueError, KeyError) as error:
+            print(f"QR snapshot unavailable: {type(error).__name__}", file=sys.stderr)
+        finally:
+            GLib.idle_add(self.sync_finished)
+
+    def sync_finished(self):
+        self.sync_pending = False
+        return False
+
+    def verify_scan(self, code, generation):
+        scanned_at = timestamp()
+        try:
+            code = normalize_qr_scan(code)
+        except ValueError:
+            print(f"Rejected QR input: length={len(code)}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+            return
+        try:
+            identity, mode = self.weighing.verify(code)
+        except urllib.error.HTTPError as error:
+            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+            return
+        except (OSError, ValueError, KeyError):
+            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+            return
+        if generation != self.scan_generation:
+            return
+        GLib.idle_add(self.weighing_started, generation, identity["person"])
+        try:
+            grams = self.weighing.record(identity, mode, scanned_at,
+                                         lambda: generation != self.scan_generation)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            command = getattr(error, "cmd", [])
+            step = Path(str(command[0])).name if command else "validation"
+            print(f"Weighing failed: {type(error).__name__} step={step} "
+                  f"timeout={getattr(error, 'timeout', None)} "
+                  f"exit={getattr(error, 'returncode', None)}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "ERROR")
+            return
+        GLib.idle_add(self.weighing_saved, generation, grams, self.weighing.last_event_id)
+
+    def weighing_started(self, generation, person):
         if generation == self.scan_generation:
             self.person = person
-            self.stage = "weighing" if person else "idle"
-            self.display("0.00", message)
+            self.stage = "weighing"
+            self.display("", "PLEASE WAIT")
+        return False
+
+    def weighing_failed(self, generation, message):
+        if generation == self.scan_generation:
+            self.stage = "invalid" if message == "INVALID" else "error"
+            self.person = ""
+            self.display("", "ACCESS DENIED\nSCAN AGAIN" if message == "INVALID" else "ERROR")
+            GLib.timeout_add(3000, self.retry_ready, generation)
+        return False
+
+    def weighing_saved(self, generation, grams, event_id):
+        if generation == self.scan_generation:
+            # record() returns only after metadata and JPEG are committed locally.
+            self.stage = "success"
+            self.current_event_id = event_id
+            self.display(f"{grams / 1000:.3f}".rstrip("0").rstrip("."), "SUCCESS")
+            self.background_sync()
+            GLib.timeout_add(2000, self.prompt_remove_bin, generation)
+        return False
+
+    def prompt_remove_bin(self, generation):
+        if generation == self.scan_generation and self.stage == "success":
+            self.display(self.reading, "REMOVE BIN")
         return False
 
     def key_pressed(self, window, event):
-        if event.keyval == Gdk.KEY_F2:
+        if event.keyval in (Gdk.KEY_F1, Gdk.KEY_F2):
             self.settings()
             return True
         if event.keyval == Gdk.KEY_Escape:
-            self.reset()
+            if self.stage not in {"checking", "weighing", "success"}:
+                self.reset()
             return True
-        if self.stage == "checking":
+        if self.stage in {"checking", "weighing", "success"}:
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Tab):
             if not self.scan_buffer:
@@ -416,6 +719,10 @@ class FieldScreen(Gtk.Window):
             return True
         value = Gdk.keyval_to_unicode(event.keyval)
         if value and chr(value).isprintable():
+            if not self.has_load:
+                return True
+            self.stage = "ready"
+            self.display("", "SCAN CODE")
             if self.timer:
                 GLib.source_remove(self.timer)
             self.scan_buffer += chr(value)

@@ -67,8 +67,65 @@ body:has(.debug:not([hidden])) { background: #f5f5f5; }
 .diagnostic-panel dl div + div { border-top: 1px solid var(--diagnostic-border); }
 .diagnostic-panel dt { color: var(--diagnostic-muted); }
 .diagnostic-panel dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.debug-columns:has(#cloud-pairing:not([hidden])) { grid-template-columns: minmax(0, 0.78fr) minmax(0, 1.22fr); align-items: start; }
+#cloud-pairing {
+  display: grid;
+  gap: 16px;
+  padding: 16px clamp(14px, 2.8vw, 22px) 20px;
+}
+.pair-endpoint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  margin: 0;
+  padding: 9px 12px;
+  border: 1px solid #e5e9e6;
+  border-radius: 8px;
+  background: #f6f8f6;
+  color: var(--diagnostic-muted);
+  font-size: 13px;
+}
+.pair-endpoint strong { font-weight: 600; }
+.pair-endpoint span:last-child { color: #263a30; overflow-wrap: anywhere; }
+.pair-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.pair-field { display: grid; min-width: 0; gap: 5px; font-weight: 650; }
+.pair-field input {
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px 10px;
+  border: 1px solid #a6aea8;
+  border-radius: 7px;
+  background: #fff;
+  color: var(--diagnostic-text);
+  font: 400 16px system-ui, sans-serif;
+}
+.pair-field input:focus-visible, .pair-actions button:focus-visible {
+  outline: 2px solid #176246;
+  outline-offset: 2px;
+}
+.pair-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pair-actions button { min-height: 40px; padding: 6px 12px; border-color: #a6aea8; }
+.pair-actions button.primary:enabled { background: #145438; border-color: #145438; }
+.pair-actions button:not(.primary):enabled:hover { background: #f2f6f3; }
+.diagnostic-panel .pair-heartbeat { padding: 0; }
+#pair-status {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: #eef5f0;
+  color: #184b34;
+  overflow-wrap: anywhere;
+}
+#pair-status[data-error="true"] { background: #fff0ee; color: #8c221a; }
+#pair-status:empty { display: none; }
 @media (max-width: 680px) {
-  .hardware-grid, .debug-columns { grid-template-columns: 1fr; }
+  .hardware-grid, .debug-columns, .debug-columns:has(#cloud-pairing:not([hidden])) { grid-template-columns: 1fr; }
+}
+@media (max-width: 440px) {
+  .pair-fields { grid-template-columns: minmax(0, 1fr); }
+  .pair-actions .primary { flex-basis: 100%; }
 }
 dialog { width: min(420px, calc(100% - 32px)); border: 1px solid #606e63; border-radius: 12px; padding: 24px; color: inherit; background: #fafbf8; }
 dialog::backdrop { background: #14181488; }
@@ -92,12 +149,12 @@ button { display: inline-grid; place-items: center; min-width: 48px; }
 }
 </style>
 <header>
-  <strong>AIScale Edge <small data-translate>／ 设备待配置</small></strong>
+  <strong>AIScale Edge <small id="edge-device-code">／ 设备待配置</small></strong>
   <ul class="connections" aria-label="连接状态">
     <li>● 秤：待验证</li><li>● 扫码器：待验证</li>
     <li>● 摄像头：待验证</li><li id="cloud-connection">● 云平台：待验证</li>
   </ul>
-  <button id="open-debug">调试页面</button>
+  <button id="open-debug">设备设置</button>
 </header>
 <main id="screen">
   <p class="phase" id="phase" role="img"></p>
@@ -107,7 +164,7 @@ button { display: inline-grid; place-items: center; min-width: 48px; }
 <main class="debug" id="debug" hidden>
   <div class="debug-heading">
     <div>
-      <h1 data-translate>设备调试</h1>
+      <h1 data-translate>设备设置</h1>
       <p class="debug-intro" data-translate>实机状态尚未接入</p>
     </div>
     <div><label for="language" data-translate>语言</label>
@@ -143,6 +200,23 @@ button { display: inline-grid; place-items: center; min-width: 48px; }
   </dl>
   </section><section class="diagnostic-panel" aria-labelledby="cloud-title">
     <h2 id="cloud-title" data-translate>平台连接</h2>
+    <form id="cloud-pairing" hidden>
+      <p class="pair-endpoint"><strong data-translate>云平台地址</strong><span>https://scale.qlzjgz.cn</span></p>
+      <div class="pair-fields">
+        <label class="pair-field"><span data-translate>设备编码</span><input id="pair-device" name="device" required autocomplete="off"></label>
+        <label class="pair-field"><span data-translate>一次性配对码</span><input id="pair-code" name="code" type="password" autocomplete="off" spellcheck="false"></label>
+      </div>
+      <div class="pair-actions">
+        <button class="primary" name="action" value="pair" data-translate>配对并激活</button>
+        <button name="action" value="resume" data-translate>恢复激活</button>
+        <button name="action" value="heartbeat" data-translate>发送认证心跳</button>
+      </div>
+      <dl class="pair-heartbeat">
+        <div><dt data-translate>心跳状态</dt><dd id="pair-connection">—</dd></div>
+        <div><dt data-translate>最后成功心跳</dt><dd id="pair-last-heartbeat">—</dd></div>
+      </dl>
+      <p role="status" id="pair-status"></p>
+    </form>
     <dl id="cloud-diagnostics">
       <div><dt data-translate>设备编码</dt><dd data-translate>未接入</dd></div>
       <div><dt data-translate>注册状态</dt><dd data-translate>待核验</dd></div>
@@ -163,6 +237,16 @@ button { display: inline-grid; place-items: center; min-width: 48px; }
 </dialog>
 <script>
 const english = {
+  "设备设置": "Device settings",
+  "云平台地址": "Cloud address",
+  "最后成功心跳": "Last successful heartbeat",
+  "配对后将自动发送心跳": "Heartbeat starts after pairing",
+  "正在连接云平台…": "Connecting to cloud…",
+  "无法连接本机 Edge 服务。": "Could not connect to the local Edge service.",
+  "一次性配对码": "One-time pairing code",
+  "配对并激活": "Pair and activate",
+  "恢复激活": "Resume activation",
+  "发送认证心跳": "Send authenticated heartbeat",
   "秤：待验证": "Scale: not verified",
   "扫码器：待验证": "Scanner: not verified",
   "摄像头：待验证": "Camera: not verified",
@@ -267,7 +351,7 @@ const loginError = document.querySelector('#error');
 function showDebug(visible) {
   screen.hidden = visible;
   debug.hidden = !visible;
-  setIcon(debugButton, visible ? 'back' : 'debug', visible ? '返回称重' : '调试页面');
+  setIcon(debugButton, visible ? 'back' : 'debug', visible ? '返回称重' : '设备设置');
 }
 
 debugButton.addEventListener('click', () => {
@@ -333,7 +417,7 @@ document.querySelectorAll('.connections li').forEach((item, index) => {
 document.querySelectorAll('[data-device-icon]').forEach((element) => {
   setIcon(element, element.dataset.deviceIcon, '');
 });
-setIcon(debugButton, 'debug', '调试页面');
+setIcon(debugButton, 'debug', '设备设置');
 setIcon(document.querySelector('#cancel-login'), 'close', '取消');
 setIcon(document.querySelector('#debug-form .primary'), 'login', '进入调试');
 
@@ -345,6 +429,126 @@ function showIdle() {
   screen.dataset.tone = 'ready';
 }
 
+const pairingForm = document.querySelector('#cloud-pairing');
+const deviceCodeLabel = document.querySelector('#edge-device-code');
+const localPairing = document.documentElement.dataset.localPairing === 'enabled';
+let configuredDeviceCode = localPairing ? pairingForm.elements.device.value.trim() : '';
+
+function renderDeviceCode() {
+  deviceCodeLabel.textContent = configuredDeviceCode
+    ? '／ ' + configuredDeviceCode
+    : translate('／ 设备待配置');
+}
+
+const heartbeatInterval = 60000;
+const heartbeatTimeout = 300000;
+let hasDeviceKey = document.documentElement.dataset.deviceKey === 'present';
+let heartbeatRejected = false;
+let lastHeartbeatConfirmedAt = null;
+let heartbeatExpiry;
+let lastHeartbeat = null;
+let cloudBusy = false;
+let heartbeatTimer;
+
+function renderCloudStatus() {
+  const hasRecentHeartbeat = lastHeartbeatConfirmedAt !== null &&
+    performance.now() - lastHeartbeatConfirmedAt < heartbeatTimeout;
+  const cloudConnected = heartbeatRejected ? false : lastHeartbeatConfirmedAt === null ? null : hasRecentHeartbeat;
+  const state = cloudConnected === null ? '待验证' : cloudConnected ? '已连接' : '未连接';
+  const label = '云平台：' + state;
+  const indicator = document.querySelector('#cloud-connection');
+  if (cloudConnected === null) setIcon(indicator, 'cloud', label);
+  else setConnection(indicator, 'cloud', label, cloudConnected);
+  document.querySelector('#pair-connection').textContent = translate(hasDeviceKey ? state : '配对后将自动发送心跳');
+  document.querySelector('#pair-last-heartbeat').textContent = lastHeartbeat
+    ? lastHeartbeat.toLocaleString(language)
+    : '—';
+}
+
+async function submitCloudAction(fields) {
+  const response = await fetch('/edge-settings', { method: 'POST', body: new URLSearchParams(fields) });
+  return { ...await response.json(), ok: response.ok };
+}
+
+async function sendHeartbeat() {
+  if (!hasDeviceKey || !configuredDeviceCode) return;
+  if (cloudBusy) {
+    heartbeatTimer = window.setTimeout(sendHeartbeat, heartbeatInterval);
+    return;
+  }
+  window.clearTimeout(heartbeatTimer);
+  cloudBusy = true;
+  const heartbeatSentAt = performance.now();
+  try {
+    const result = await submitCloudAction({ action: 'heartbeat', device: configuredDeviceCode });
+    const timestamp = new Date(result.receipt?.last_seen_at);
+    if (result.ok && result.receipt?.device_id === configuredDeviceCode &&
+        Number.isFinite(timestamp.getTime())) {
+      heartbeatRejected = false;
+      lastHeartbeat = timestamp;
+      lastHeartbeatConfirmedAt = heartbeatSentAt;
+      window.clearTimeout(heartbeatExpiry);
+      heartbeatExpiry = window.setTimeout(renderCloudStatus,
+        Math.max(0, heartbeatTimeout - (performance.now() - heartbeatSentAt)));
+    } else if (result.cloud_status === 401 || result.cloud_status === 403) {
+      heartbeatRejected = true;
+    }
+  } catch {
+    // Keep the last confirmed status until its five-minute window expires.
+  } finally {
+    cloudBusy = false;
+    renderCloudStatus();
+    heartbeatTimer = window.setTimeout(sendHeartbeat, heartbeatInterval);
+  }
+}
+
+if (localPairing) {
+  pairingForm.hidden = false;
+  document.querySelector('#cloud-diagnostics').hidden = true;
+  pairingForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const fields = new FormData(pairingForm, event.submitter);
+    if (fields.get('action') === 'heartbeat') {
+      await sendHeartbeat();
+      return;
+    }
+    if (cloudBusy) return;
+    cloudBusy = true;
+    const status = document.querySelector('#pair-status');
+    const buttons = [...pairingForm.querySelectorAll('button')];
+    pairingForm.elements.code.value = '';
+    buttons.forEach(button => { button.disabled = true; });
+    status.dataset.error = 'false';
+    status.textContent = translate('正在连接云平台…');
+    let activated = false;
+    try {
+      const result = await submitCloudAction(fields);
+      status.dataset.error = String(!result.ok);
+      status.textContent = result.message;
+      activated = result.ok;
+      if (activated) {
+        const nextDevice = fields.get('device').trim();
+        lastHeartbeat = null;
+        lastHeartbeatConfirmedAt = null;
+        heartbeatRejected = false;
+        window.clearTimeout(heartbeatExpiry);
+        renderCloudStatus();
+        configuredDeviceCode = nextDevice;
+        hasDeviceKey = true;
+        renderDeviceCode();
+      }
+    } catch {
+      status.dataset.error = 'true';
+      status.textContent = translate('无法连接本机 Edge 服务。');
+    } finally {
+      cloudBusy = false;
+      buttons.forEach(button => { button.disabled = false; });
+    }
+    if (activated) await sendHeartbeat();
+  });
+  sendHeartbeat();
+}
+
 const staticText = [...document.querySelectorAll('[data-translate]')].map((element) => {
   const node = element.lastChild;
   return [node, node.textContent];
@@ -353,6 +557,8 @@ const staticText = [...document.querySelectorAll('[data-translate]')].map((eleme
 function applyLanguage() {
   document.documentElement.lang = language;
   document.title = translate('AIScale Edge · 现场称重');
+  renderDeviceCode();
+  if (localPairing) renderCloudStatus();
   languagePicker.value = language;
   document.querySelector('.connections').setAttribute('aria-label', translate('连接状态'));
   staticText.forEach(([node, source]) => { node.textContent = translate(source); });

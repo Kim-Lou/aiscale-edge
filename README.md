@@ -4,7 +4,7 @@ AI 称重机上位机的 C++ 工程。目标部署环境为 K1 MINI 上的 Ubunt
 
 ## 构建
 
-使用支持 C++17 的编译器、Make、SQLite（3.38 及以上，启用 JSON）和 libcurl 开发文件。Ubuntu 可安装 `libsqlite3-dev` 和 `libcurl4-openssl-dev`。在目标板或本机运行：
+使用支持 C++17 的编译器、Make、SQLite（3.38 及以上，启用 JSON）、libcurl、TurboJPEG 和 OpenSSL 开发文件。Ubuntu 可安装 `libsqlite3-dev`、`libcurl4-openssl-dev`、`libturbojpeg0-dev` 和 `libssl-dev`。在目标板或本机运行：
 
 ```sh
 make
@@ -56,6 +56,24 @@ bash deploy/k1mini/rollout-release.sh full /tmp/aiscale-full.tgz
 ### 从 GitHub 更新两台设备
 
 发布到 GitHub 的 `main` 后，在 Mac 上运行 `bash deploy/k1mini/update-from-github.sh`。它下载并打印同一个提交号，用首次安装留在板上的 SDK 重新编译主程序和探针，同时更新现场屏。更新包不包含本地未提交的修改。新版构建和回放通过后才切换 `~/.local/share/aiscale-edge/current`；已有图形会话时验证现场屏窗口，并在验证失败时恢复旧版本。
+
+### 配对设备凭证
+
+在 `~/.config/aiscale-edge/` 设置 `cloud-url`（HTTPS 云平台来源）及 `device-id`（出厂设备编号）。打开 F1/F2「设备设置」，输入云平台签发的一次性配对码并点击「配对 / 恢复激活」。激活成功后 Key 保存至该目录的 `device-token`，权限为 0600。回复中断后留空点击同一按钮恢复激活。如果换取响应丢失或待激活 Key 已过期，请管理员重新签发配对码。
+
+无界面时在部署源码根目录运行以下命令，配对码通过隐藏输入读取。激活回执丢失时可追加 `--resume`。
+
+```sh
+python3 deploy/k1mini/device_pairing.py --config "${XDG_CONFIG_HOME:-$HOME/.config}/aiscale-edge"
+```
+
+主程序默认读取同一配置目录的 `device-token`。显式设置的 `AISCALE_DEVICE_TOKEN_FILE` 或旧版 `AISCALE_DEVICE_TOKEN` 可覆盖默认路径。切换到配对签发时，移除启动配置中的旧明文环境变量，或指定指向更新后文件的路径。
+
+板端现场屏启动或配对成功后发送认证心跳，随后每 60 秒发送一次。收到云端回执后更新顶部连接状态和设置中的最近成功时间。Mac 浏览器联调页在页面打开期间按相同周期发送。
+
+### Mac 浏览器联调
+
+在项目根目录运行 `python3 -B preview/server.py`，访问 `http://127.0.0.1:18765/`。浏览器预览连接 AIScale 云平台，使用独立于板端的预览配置目录。可用 `--config` 指定另一目录。设置入口使用浏览器预览调试密码，K1 MINI 上的 GTK 现场屏继续使用板端设置 PIN。
 
 ### 主程序和探针
 
@@ -142,7 +160,7 @@ python3 tests/replay/probe_smoke.py
 | 称重 A2 | 伪终端覆盖只读请求、合法响应、坏 CRC 与仪表异常 | D056 选配和寄存器映射、砝码、单位和稳定性 |
 | 抓拍 A3 | 使用项目内 ARM64 SDK 头文件完成 C++ 语法检查 | Ubuntu ARM64 链接、依赖加载、登入、抓拍、解码和画面时效 |
 
-探针用于现场采集证据。重量稳定判定、会话配对和设备采集自动入队留待设备契约冻结后接入。
+探针用于现场采集证据。现场屏的单次采集使用已验证的 D056 float32 配置，换仪表后先重新核对读数格式及重量稳定条件。
 
 
 ## 模拟称重与 v2 同步
@@ -158,4 +176,29 @@ python3 tests/replay/probe_smoke.py
 
 `CLOUD_ORIGIN` 使用 HTTPS 的主机与可选端口。端到端模拟允许 `http://127.0.0.1:端口`。上传启用 TLS 服务端验证。 `sync-once` 每次尝试一笔，收到与当前事件匹配的 200 或 201 提交回执后标记已同步。超时、断网、回执错误或鉴权失败保留待传。400、409、413、422 将原记录保留在待人工处理状态。同步退出码非零时查看终端诊断及 `status` 中的计数。
 
-本轮由测试或操作员触发重试。定时后台退避、现场采集自动入队和已同步照片保留策略属于正式服务阶段。模拟测试方法见 [AIScale Cloud](../aiscale-cloud/README.md#验证)。
+Edge 发送前处理 JPEG，上传文件最多 500,000 字节，长边最多 1536 像素。按需降低 JPEG 质量和分辨率，已足够小的图可保留原 JPEG。原图留在 SQLite；首次发送前另存上传版本，按该版本重填 `photo_size_bytes` 和 `photo_sha256`，重试复用同一份字节。压缩失败时记录保留待传并输出错误。升级前已提交到云端但丢失回执的旧记录，如果升级后图片内容变化，重试会进入待人工处理状态并返回 409。
+
+上述命令也可用于手工检查本地队列。模拟测试方法见 [AIScale Cloud](../aiscale-cloud/docs/README.md#验证)。
+
+
+## 现场屏断网称重与补传
+
+先部署支持 `/api/v2/device/qr-snapshot` 和 `/api/v2/device/verify-qr-session` 的云端，再更新 Edge。设备须已配对。部署现场屏前，在 `k1mini.conf` 配好稳定的称重串口路径、已验证的 D056 只读参数及相机通道。现场屏用户须能直接打开称重串口，且相机密码文件 `~/.config/aiscale-edge/camera-password` 权限为 `600`。
+
+- 设备启动后及后台每 5 秒尝试更新设备专属二维码清单。只有已同步、已授权的码可以断网使用。清单仅存码值摘要，并与云地址、设备编号和当前设备凭据绑定；更换配对密钥后须先联网重新拉取。
+- 每次扫码先请求在线验码。云端明确拒绝时本次立即拒绝并清除该码的本机授权，设备凭据被拒绝时清除整份缓存。只有网络连接失败时才查缓存。断网期间使用最后一次有效清单，云端的变更首次能通信时生效。
+- 放置负载后扫码。现场屏按高字在前 float32 解码，按克取整，等待连续三次相同且在设备量程内的正重量，然后抓拍。完整记录连同原 JPEG 在本机持久入队后才显示重量和 SUCCESS；2 秒后提示 REMOVE BIN，重量降至 ≤1 kg 后自动开始下一笔。
+- 数据位于 `${XDG_DATA_HOME:-$HOME/.local/share}/aiscale-edge/weighing/`。后台每 5 秒尝试补传，与主界面完成状态及二维码缓存刷新独立。只有收到对应事件的提交回执才标记完成。云端停用二维码会阻止下一次授权，断网期间已完成的记录仍按原事件编号补传。
+
+实机验收时先在线签发并验证一个测试码，再暂时切断板到云端的网络并保留相机直连。断网完成一笔，重启现场屏并核对待传记录，恢复网络后核对云历史中只有一笔。随后禁用该码并扫码，核对联网拒绝，用第二轮断网验证缓存中的旧授权没有恢复。
+
+现场屏可识别同一次 HID 输入中连续出现的多份完全相同云平台二维码，只发起一次验码。长度错误、分段内容不同或其他格式异常时提示重扫。
+
+## scale001 已确认版本 v1.3.17
+
+本次部署基线及操作规则见 [现场屏说明](deploy/k1mini/bindings/scale001/SCREEN.md)，设备绑定与 HTTP 优先、SDK 备用抓拍见 [相机说明](deploy/k1mini/bindings/scale001/README.md)。[版本清单](deploy/k1mini/bindings/scale001/release-manifest.json)记录已部署文件校验值。设备密码、云端凭据和本地数据库不进入版本库。浏览器预览仅用于调试，不作为板端当前 UI 的验收基准。
+
+```sh
+python3 -m unittest discover -s tests/replay -p "*_test.py"
+python3 tests/replay/probe_smoke.py
+```
