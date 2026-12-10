@@ -13,9 +13,11 @@ import subprocess
 import sys
 import time
 
-from device_pairing import heartbeat, pair, cloud_origin
+from device_pairing import heartbeat, pair, cloud_origin, parse_cloud_time
 from urllib.parse import urlsplit
 from network_indicator import uplink_label
+from wifi_settings import show_wifi
+from mouse_presence import mouse_present
 from offline_weighing import Weighing, normalize_qr_scan, timestamp
 
 import gi
@@ -26,7 +28,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.17"
+DISPLAY_VERSION = "1.3.19"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -38,7 +40,7 @@ class FieldScreen(Gtk.Window):
         self.set_decorated(False)
         self.fullscreen()
         self.connect("destroy", Gtk.main_quit)
-        self.connect("realize", self.hide_pointer)
+        self.connect("realize", self.update_pointer)
         self.connect("key-press-event", self.key_pressed)
         self.camera_target = None
         self.camera_reachable = None
@@ -101,9 +103,16 @@ class FieldScreen(Gtk.Window):
             self.status_labels.append(label)
         self.network_label = Gtk.Label(label="NET ?")
         center.pack_start(self.network_label, False, False, 0)
+        self.language_button = Gtk.Button()
+        self.language_button.connect("clicked", self.toggle_language)
+        self.language_button.set_can_focus(False)
         self.settings_button = Gtk.Button()
+        self.settings_button.set_image(Gtk.Image.new_from_icon_name("emblem-system-symbolic", Gtk.IconSize.BUTTON))
+        self.settings_button.set_can_focus(False)
         self.settings_button.connect("clicked", self.settings)
+        right.set_spacing(8)
         right.pack_end(self.settings_button, False, False, 0)
+        right.pack_end(self.language_button, False, False, 0)
 
         layout.pack_start(header, False, False, 0)
         self.weight = Gtk.DrawingArea()
@@ -140,12 +149,18 @@ class FieldScreen(Gtk.Window):
         self.send_heartbeat()
         GLib.timeout_add_seconds(15, self.check_network)
         self.check_network()
+        GLib.timeout_add(500, self.update_pointer)
         self.set_focus(None)
 
-    def hide_pointer(self, widget):
-        window = widget.get_window()
-        if window:
-            window.set_cursor(Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR))
+    def update_pointer(self, *_):
+        present = mouse_present()
+        for widget in Gtk.Window.list_toplevels():
+            window = widget.get_window()
+            if window:
+                cursor = None if present else Gdk.Cursor.new_for_display(
+                    window.get_display(), Gdk.CursorType.BLANK_CURSOR)
+                window.set_cursor(cursor)
+        return True
 
     def draw_weight(self, widget, context):
         width = widget.get_allocated_width()
@@ -170,7 +185,7 @@ class FieldScreen(Gtk.Window):
         color = (.75, .08, .08) if error else (0, 0, 0)
         has_weight = bool(self.reading) and self.stage == "success"
         if has_weight:
-            paint(self.instruction, 0, height * .14, color)
+            paint(self.localized_instruction(), 0, height * .14, color)
             digits = widget.create_pango_layout(self.reading)
             digits.set_font_description(Pango.FontDescription("DS-Digital Bold 100"))
             unit = widget.create_pango_layout("kg")
@@ -195,7 +210,7 @@ class FieldScreen(Gtk.Window):
             PangoCairo.show_layout(context, unit)
             context.restore()
         else:
-            paint(self.instruction, 0, height, color)
+            paint(self.localized_instruction(), 0, height, color)
 
     def advance_prompt(self, widget, event):
         if self.stage in {"invalid", "error"}:
@@ -239,10 +254,25 @@ class FieldScreen(Gtk.Window):
     def tr(self, zh, en):
         return en if self.english else zh
 
+    def localized_instruction(self):
+        translations = {"PLACE BIN": "请放桶", "SCAN CODE": "请扫码",
+                        "VERIFYING": "识别中", "PLEASE WAIT": "请稍候",
+                        "SUCCESS": "成功", "REMOVE BIN": "请移走桶",
+                        "ACCESS DENIED\nSCAN AGAIN": "身份无效\n请重新扫码", "ERROR": "错误"}
+        return self.instruction if self.english else translations.get(self.instruction, self.instruction)
+
+    def toggle_language(self, *_):
+        self.english = not self.english
+        self.pref.parent.mkdir(parents=True, exist_ok=True)
+        self.pref.write_text("en" if self.english else "zh")
+        self.refresh_labels()
+        self.weight.queue_draw()
+
     def refresh_labels(self):
         self.brand.set_text(self.device_id)
         self.brand.set_tooltip_text(self.device_id)
-        self.settings_button.set_label(self.tr("设置", "Settings"))
+        self.language_button.set_label(self.tr("中文", "EN"))
+        self.settings_button.set_tooltip_text(self.tr("设置", "Settings"))
         self.footer.set_text(self.tr("请使用扫码器 · Esc 清台", "Scan a QR code · Esc to clear"))
         self.refresh_diagnostics()
 
@@ -353,8 +383,8 @@ class FieldScreen(Gtk.Window):
         self.network_state = state
         text = {"online": "NET ON", "offline": "NET OFF", "local": "NET LOCAL",
                 "portal": "NET LOGIN", "unknown": "NET ?"}[state]
-        self.network_label.set_text(label if state == "online" and label else
-                                    (label + " ?" if label else text))
+        mark = " ✓" if state == "online" else " ×" if state in {"offline", "local", "portal"} else " ?"
+        self.network_label.set_text((label or text) + mark)
         self.network_label.set_tooltip_text("Internet: " + state + "; uplink display priority LAN > WIFI > 4G; routing unchanged")
         return False
 
@@ -385,7 +415,7 @@ class FieldScreen(Gtk.Window):
         if receipt:
             self.heartbeat_rejected = False
             self.last_heartbeat_sent = sent_at
-            self.last_heartbeat = datetime.fromisoformat(receipt["last_seen_at"]).astimezone()
+            self.last_heartbeat = parse_cloud_time(receipt["last_seen_at"]).astimezone()
             self.device_id = receipt["device_id"]
             self.brand.set_text(self.device_id)
             self.brand.set_tooltip_text(self.device_id)
@@ -512,7 +542,11 @@ class FieldScreen(Gtk.Window):
         dialog = Gtk.Dialog(title=self.tr("设备设置", "Device settings"), transient_for=self, modal=True)
         dialog.add_button(self.tr("返回称重", "Back to weighing"), Gtk.ResponseType.CLOSE)
         grid = Gtk.Grid(column_spacing=24, row_spacing=12, margin=20)
-        dialog.get_content_area().add(grid)
+        dialog.set_default_size(880, 520)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(grid)
+        dialog.get_content_area().pack_start(scroll, True, True, 0)
         diagnostics = self.diagnostic_rows()
         rows = [(title, detail) for title, _, detail in diagnostics]
         network_label = self.tr("活动网络接口", "Active interfaces")
@@ -570,6 +604,9 @@ class FieldScreen(Gtk.Window):
                 GLib.idle_add(finish, message, activated)
             threading.Thread(target=run, daemon=True).start()
         connect.connect("clicked", start_pairing)
+        wifi = Gtk.Button(label=self.tr("Wi-Fi 配网", "Wi-Fi setup"))
+        wifi.connect("clicked", lambda *_: show_wifi(dialog, self.tr, self.check_network))
+        dialog.get_content_area().pack_start(wifi, False, False, 6)
         dialog.show_all()
         dialog.run()
         self.detail_labels.clear()

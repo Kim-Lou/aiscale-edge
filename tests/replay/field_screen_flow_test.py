@@ -31,6 +31,7 @@ class FlowTest(unittest.TestCase):
         self.s = object.__new__(Screen)
         self.s.scan_generation = 1
         self.s.stage = 'checking'
+        self.s.english = True
         self.s.person = ''
         self.s.reading = ''
         self.s.has_load = True
@@ -45,6 +46,20 @@ class FlowTest(unittest.TestCase):
         self.s.weighing.record.return_value = 72800
         self.s.weighing.last_event_id = 'this-event'
         self.s.background_sync = Mock()
+
+    def test_network_checkmark_requires_online(self):
+        self.s.network_label = Mock()
+        for state, expected in [('online', 'WIFI ✓'), ('local', 'WIFI ×'), ('portal', 'WIFI ×'), ('unknown', 'WIFI ?')]:
+            self.s.finish_network(state, 'WIFI')
+            self.s.network_label.set_text.assert_called_with(expected)
+
+    def test_language_changes_prompt_not_workflow(self):
+        self.s.instruction = 'ACCESS DENIED\nSCAN AGAIN'
+        self.s.english = False
+        self.assertEqual(self.s.localized_instruction(), '身份无效\n请重新扫码')
+        self.assertEqual(self.s.instruction, 'ACCESS DENIED\nSCAN AGAIN')
+        self.s.english = True
+        self.assertEqual(self.s.localized_instruction(), self.s.instruction)
 
     def test_invalid_never_reads_scale_or_captures(self):
         self.s.verify_scan('bad', 1)

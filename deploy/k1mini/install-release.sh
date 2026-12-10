@@ -18,7 +18,7 @@ if [[ "$mode" == full ]]; then
     sudo apt-get update
     sudo apt-get install -y build-essential python3 python3-gi python3-gi-cairo \
         gir1.2-gtk-3.0 libsqlite3-dev libcurl4-openssl-dev libturbojpeg0-dev libssl-dev fontconfig fonts-noto-cjk \
-        wmctrl x11-xserver-utils
+        wmctrl x11-xserver-utils network-manager-gnome
     if ! command -v xfce4-session >/dev/null; then
         sudo apt-get install -y xfce4
     fi
@@ -116,7 +116,7 @@ if [[ "$mode" == update ]]; then
         nohup "$store/start-screen.sh" </dev/null >/dev/null 2>&1 9>&- &
         screen_pid=$!
         for attempt in {1..10}; do
-            if wmctrl -lGp | awk -v pid="$screen_pid" '$3==pid && $6==1024 && $7==600 && /AIScale Edge/ {ok=1} END {exit !ok}'; then
+            if wmctrl -lGp | awk -v pid="$screen_pid" '$3==pid && $6==1024 && $7==600 && /AIScale/ {ok=1} END {exit !ok}'; then
                 printf '%s: updated to ' "$name"
                 cat "$release/revision"
                 exit 0

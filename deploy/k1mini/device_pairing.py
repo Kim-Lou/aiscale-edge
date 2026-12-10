@@ -69,6 +69,14 @@ def cloud_origin(config, allow_loopback_http=False):
     return origin
 
 
+def parse_cloud_time(value):
+    """Accept UTC Z receipts on the board's Python 3.8 as well as numeric offsets."""
+    parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    if parsed.tzinfo is None:
+        raise ValueError("Heartbeat response must include a timezone")
+    return parsed
+
+
 def heartbeat(config, allow_loopback_http=False):
     origin = cloud_origin(config, allow_loopback_http)
     device = (config / "device-id").read_text().strip()
@@ -78,8 +86,7 @@ def heartbeat(config, allow_loopback_http=False):
     receipt = post(origin, "/api/v2/device/heartbeat", {}, token)
     if receipt["device_id"] != device or not isinstance(receipt["last_seen_at"], str):
         raise ValueError("Invalid heartbeat response")
-    if datetime.fromisoformat(receipt["last_seen_at"]).tzinfo is None:
-        raise ValueError("Heartbeat response must include a timezone")
+    parse_cloud_time(receipt["last_seen_at"])
     return receipt
 
 
