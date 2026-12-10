@@ -7,9 +7,10 @@
 - 2026-12-10: kickpi dialout access verified. Zero raw `00000000`; three loaded samples `409ccccd` decode to 4.9 kg, matching operator's display. Operator confirmed >1 kg switches to SCAN CODE and removal restores PLACE BIN.
 - Camera not connected at this commissioning stage. Credentials are held only in the device configuration/password file; do not copy scale001's host/MAC-bound capture helper.
 
-## Screen 1.3.19 contract
+## Screen 1.3.20 contract
 
 - Cursor is visible while a real mouse is attached, hidden otherwise, refreshed every 500 ms for application windows (including settings). Live Linux input/udev classification excludes touchscreens, touchpads, virtual devices and keyboard scanners. Native system dialogs retain their own cursor behavior.
+- First boot and the first start of each new release default to English, including devices previously set to Chinese. Manual language selection is preserved across restarts of that same release.
 - Header language button switches Chinese/English immediately and persists the choice. It changes wording, not transaction state or the >1 kg gate. The adjacent gear button and F1 (also F2) open the same six-digit PIN-protected settings. The language button displays the current language (EN / 中文).
 - Settings → Wi-Fi setup uses `network-manager-gnome` / `nm-connection-editor` to add or edit SSID/security/password; then refresh, select a saved Wi-Fi profile and connect. Existing Ethernet/camera profiles cannot be selected for activation here. NetworkManager retains secrets; application commands/logs do not contain passwords. System authorization remains enforced. Requires a local keyboard for entry; no on-screen keyboard or enterprise provisioning is supplied by this application.
 - Connecting a different Wi-Fi network can interrupt SSH. Failed connection is displayed; no connection profiles are deleted. The current uplink is not explicitly disconnected before activation.

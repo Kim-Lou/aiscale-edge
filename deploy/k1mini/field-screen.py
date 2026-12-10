@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from network_indicator import uplink_label
 from wifi_settings import show_wifi
 from mouse_presence import mouse_present
+from display_preferences import load_english
 from offline_weighing import Weighing, normalize_qr_scan, timestamp
 
 import gi
@@ -28,7 +29,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.19"
+DISPLAY_VERSION = "1.3.20"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -66,7 +67,7 @@ class FieldScreen(Gtk.Window):
         self.sync_pending = False
         id_file = self.pref.parent / "device-id"
         self.device_id = id_file.read_text().strip() if id_file.is_file() else "—"
-        self.english = self.pref.is_file() and self.pref.read_text().strip() == "en"
+        self.english = load_english(self.pref, str(Path(__file__).resolve().parents[2]) + ":" + DISPLAY_VERSION)
         header = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         header.set_name("header")
         title_row = Gtk.Box(spacing=10)

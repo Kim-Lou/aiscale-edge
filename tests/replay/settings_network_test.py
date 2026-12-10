@@ -6,8 +6,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'deploy/k1mini'))
 from device_pairing import parse_cloud_time, heartbeat
 from wifi_settings import saved_wifi, connect_wifi
 from mouse_presence import mouse_present
+from display_preferences import load_english
 
 class SettingsNetworkTest(unittest.TestCase):
+    def test_new_release_defaults_english_and_keeps_manual_choice(self):
+        with tempfile.TemporaryDirectory() as d:
+            pref=Path(d)/'display-language'
+            self.assertTrue(load_english(pref, 'release-a'))
+            pref.write_text('zh')
+            self.assertFalse(load_english(pref, 'release-a'))
+            self.assertTrue(load_english(pref, 'release-b'))
+            self.assertEqual(pref.read_text(), 'en')
+            pref.unlink()
+            self.assertTrue(load_english(pref, 'release-b'))
+
     def test_mouse_hotplug_excludes_touch_scanner_and_stale_entries(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); inputs=root/'input'; db=root/'udev'
