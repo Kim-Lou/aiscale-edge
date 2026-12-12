@@ -11,6 +11,7 @@ import urllib.error
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deploy/k1mini'))
 from offline_weighing import normalize_qr_scan, timestamp
+from cycle_journal import CycleNeedsRecovery
 
 module = ast.parse((ROOT / 'deploy/k1mini/field-screen.py').read_text())
 controller = next(n for n in module.body if isinstance(n, ast.ClassDef))
@@ -18,7 +19,11 @@ callbacks = []
 def later(delay, callback, *args):
     callbacks.append((callback, args))
     return 1
-namespace = dict(Gtk=types.SimpleNamespace(Window=object),
+class ImmediateThread:
+    def __init__(self, target, args=(), **kwargs): self.target,self.args=target,args
+    def start(self): self.target(*self.args)
+
+namespace = dict(threading=types.SimpleNamespace(Thread=ImmediateThread), CycleNeedsRecovery=CycleNeedsRecovery, Gtk=types.SimpleNamespace(Window=object),
                  GLib=types.SimpleNamespace(idle_add=lambda f,*a: f(*a), timeout_add=later),
                  normalize_qr_scan=normalize_qr_scan, timestamp=timestamp,
                  urllib=urllib, subprocess=subprocess, sys=sys, Path=Path)
@@ -35,6 +40,8 @@ class FlowTest(unittest.TestCase):
         self.s.person = ''
         self.s.reading = ''
         self.s.has_load = True
+        self.s.empty_samples = self.s.loaded_samples = 0
+        self.s.cycle_needs_clear = False
         self.s.scan_buffer = ''
         self.s.presence_pending = False
         self.s.poll_presence = Mock()
@@ -124,7 +131,7 @@ class FlowTest(unittest.TestCase):
         self.s.stage='idle'
         self.s.presence_finished(1,0)
         self.assertEqual(self.s.instruction,'PLACE BIN')
-        self.s.presence_finished(1,72800)
+        for _ in range(3): self.s.presence_finished(1,72800)
         self.assertEqual(self.s.instruction,'SCAN CODE')
         self.assertEqual(self.s.reading,'')
         self.s.presence_finished(1,0)
@@ -137,7 +144,7 @@ class FlowTest(unittest.TestCase):
             self.s.presence_finished(1,grams)
             self.assertEqual(self.s.instruction,'PLACE BIN')
             self.assertFalse(self.s.has_load)
-        self.s.presence_finished(1,1001)
+        for _ in range(3): self.s.presence_finished(1,1001)
         self.assertEqual(self.s.instruction,'SCAN CODE')
         self.assertTrue(self.s.has_load)
 
@@ -158,12 +165,16 @@ class FlowTest(unittest.TestCase):
 
     def test_success_resets_only_at_or_below_one_kg(self):
         self.s.stage='success'
+        self.s.cycle_needs_clear=True
         self.s.reset=Mock()
         self.s.presence_finished(1,1001)
         self.s.reset.assert_not_called()
         self.s.presence_finished(1,None)
         self.s.reset.assert_not_called()
         self.s.presence_finished(1,1000)
+        self.s.reset.assert_not_called()
+        self.s.presence_finished(1,None)
+        for _ in range(3): self.s.presence_finished(1,1000)
         self.s.reset.assert_called_once()
 
     def test_ready_and_checking_never_render_weight(self):
@@ -184,6 +195,32 @@ class FlowTest(unittest.TestCase):
             with self.assertRaises(StopIteration):
                 self.s.draw_weight(widget,Mock())
             self.assertEqual(values,[self.s.instruction])
+
+    def test_restart_while_loaded_blocks_scan_until_confirmed_empty(self):
+        self.s.stage='recovering'; self.s.cycle_needs_clear=True
+        self.s.display('', 'REMOVE BIN')
+        for _ in range(4): self.s.presence_finished(1,4900)
+        self.s.scan_buffer='A'*43
+        self.s.submit_scan()
+        self.s.weighing.verify.assert_not_called()
+        self.s.scan_buffer=''
+        for _ in range(3): self.s.presence_finished(1,0)
+        self.s.weighing.finish_unloaded_cycle.assert_called_once()
+        self.assertEqual(self.s.stage,'idle')
+
+    def test_pending_save_failure_blocks_next_round(self):
+        self.s.stage='recovering'; self.s.cycle_needs_clear=True
+        self.s.weighing.finish_unloaded_cycle.side_effect=OSError('disk full')
+        for _ in range(3): self.s.presence_finished(1,0)
+        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE ERROR'))
+        self.assertTrue(self.s.cycle_needs_clear)
+
+    def test_unknown_commit_cannot_enter_normal_retry(self):
+        self.s.weighing.record.side_effect=CycleNeedsRecovery('unknown')
+        self.s.verify_scan('A'*43,1)
+        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE ERROR'))
+        self.s.retry_ready(1)
+        self.assertEqual(self.s.stage,'recovering')
 
     def test_old_remove_prompt_cannot_override_next_round(self):
         self.s.stage='idle'

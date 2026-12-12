@@ -4,6 +4,8 @@ from pathlib import Path
 from datetime import datetime
 import urllib.error
 import hmac
+import fcntl
+import os
 import platform
 import shlex
 import socket
@@ -20,6 +22,7 @@ from wifi_settings import show_wifi
 from mouse_presence import mouse_present
 from display_preferences import load_english
 from offline_weighing import Weighing, normalize_qr_scan, timestamp
+from cycle_journal import CycleNeedsRecovery
 
 import gi
 
@@ -29,7 +32,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.20"
+DISPLAY_VERSION = "1.3.21"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -59,10 +62,16 @@ class FieldScreen(Gtk.Window):
         self.stage = "idle"
         self.presence_pending = False
         self.has_load = False
+        self.loaded_samples = 0
+        self.empty_samples = 0
+        self.cycle_needs_clear = True
         layout = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.add(layout)
         self.pref = Path(GLib.get_user_config_dir()) / "aiscale-edge" / "display-language"
         data = Path(GLib.get_user_data_dir()) / "aiscale-edge" / "weighing"
+        data.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._instance_lock = os.fdopen(os.open(data / 'screen.lock', os.O_CREAT | os.O_RDWR, 0o600), 'w')
+        fcntl.flock(self._instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.weighing = Weighing(self.pref.parent, data, Path(__file__).resolve().parents[2])
         self.sync_pending = False
         id_file = self.pref.parent / "device-id"
@@ -141,6 +150,9 @@ class FieldScreen(Gtk.Window):
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, 600)
         self.refresh_labels()
         self.reset()
+        # A restart cannot prove the old physical load was removed, even on first upgrade.
+        self.stage = 'recovering'
+        self.display('', 'REMOVE BIN')
         GLib.timeout_add_seconds(3, self.refresh_diagnostics)
         GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self.send_heartbeat)
         GLib.timeout_add_seconds(5, self.background_sync)
@@ -182,7 +194,7 @@ class FieldScreen(Gtk.Window):
             context.move_to(-bounds.x, -bounds.y)
             PangoCairo.show_layout(context, text)
             context.restore()
-        error = self.stage in {"invalid", "error"}
+        error = self.stage in {"invalid", "error"} or self.instruction == "SAVE ERROR"
         color = (.75, .08, .08) if error else (0, 0, 0)
         has_weight = bool(self.reading) and self.stage == "success"
         if has_weight:
@@ -219,7 +231,7 @@ class FieldScreen(Gtk.Window):
         return True
 
     def poll_presence(self):
-        if not self.presence_pending and self.stage in {"idle", "ready", "success"} and not self.scan_buffer:
+        if not self.presence_pending and self.stage in {'idle', 'ready', 'success', 'recovering'} and not self.scan_buffer:
             self.presence_pending = True
             generation = self.scan_generation
             threading.Thread(target=self.read_presence, args=(generation,), daemon=True).start()
@@ -228,21 +240,46 @@ class FieldScreen(Gtk.Window):
     def read_presence(self, generation):
         try:
             grams = self.weighing.presence_grams()
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        except Exception:
             grams = None
         GLib.idle_add(self.presence_finished, generation, grams)
 
     def presence_finished(self, generation, grams):
         self.presence_pending = False
-        if generation != self.scan_generation or self.stage not in {"idle", "ready", "success"} or self.scan_buffer:
+        if generation != self.scan_generation or self.stage not in {'idle', 'ready', 'success', 'recovering'} or self.scan_buffer:
             return False
-        self.has_load = grams is not None and grams > 1000
-        if self.stage == "success":
-            if grams is not None and grams <= 1000:
-                self.reset()
+        self.loaded_samples = self.loaded_samples + 1 if grams is not None and grams > 1000 else 0
+        self.empty_samples = self.empty_samples + 1 if grams is not None and grams <= 1000 else 0
+        self.has_load = self.loaded_samples >= 3
+        if self.empty_samples >= 3 and self.cycle_needs_clear:
+            self.stage = 'clearing'
+            self.has_load = False
+            threading.Thread(target=self.finish_unload, args=(generation,), daemon=True).start()
+        elif self.stage not in {'success', 'recovering'}:
+            self.stage = 'ready' if self.has_load else 'idle'
+            self.display('', 'SCAN CODE' if self.has_load else 'PLACE BIN')
+        return False
+
+    def finish_unload(self, generation):
+        try:
+            self.weighing.finish_unloaded_cycle()
+        except Exception as error:
+            print(f'Cycle recovery blocked: {type(error).__name__}', file=sys.stderr)
+            GLib.idle_add(self.unload_finished, generation, False)
         else:
-            self.stage = "ready" if self.has_load else "idle"
-            self.display("", "SCAN CODE" if self.has_load else "PLACE BIN")
+            GLib.idle_add(self.unload_finished, generation, True)
+
+    def unload_finished(self, generation, success):
+        if generation != self.scan_generation:
+            return False
+        self.empty_samples = self.loaded_samples = 0
+        self.has_load = False
+        if success:
+            self.cycle_needs_clear = False
+            self.reset()
+        else:
+            self.stage = 'recovering'
+            self.display('', 'SAVE ERROR')
         return False
 
     def retry_ready(self, generation):
@@ -258,7 +295,7 @@ class FieldScreen(Gtk.Window):
     def localized_instruction(self):
         translations = {"PLACE BIN": "请放桶", "SCAN CODE": "请扫码",
                         "VERIFYING": "识别中", "PLEASE WAIT": "请稍候",
-                        "SUCCESS": "成功", "REMOVE BIN": "请移走桶",
+                        "SUCCESS": "成功", "REMOVE BIN": "请移走桶", "SAVE ERROR": "保存异常",
                         "ACCESS DENIED\nSCAN AGAIN": "身份无效\n请重新扫码", "ERROR": "错误"}
         return self.instruction if self.english else translations.get(self.instruction, self.instruction)
 
@@ -632,6 +669,8 @@ class FieldScreen(Gtk.Window):
         self.scan_buffer = ""
         self.person = ""
         self.stage = "idle"
+        self.has_load = False
+        self.loaded_samples = self.empty_samples = 0
         self.current_event_id = None
         self.display("", "PLACE BIN")
 
@@ -689,7 +728,7 @@ class FieldScreen(Gtk.Window):
         except urllib.error.HTTPError as error:
             GLib.idle_add(self.weighing_failed, generation, "INVALID")
             return
-        except (OSError, ValueError, KeyError):
+        except Exception:
             GLib.idle_add(self.weighing_failed, generation, "INVALID")
             return
         if generation != self.scan_generation:
@@ -698,7 +737,11 @@ class FieldScreen(Gtk.Window):
         try:
             grams = self.weighing.record(identity, mode, scanned_at,
                                          lambda: generation != self.scan_generation)
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        except CycleNeedsRecovery as error:
+            print(f'Local commit requires recovery: {type(error).__name__}', file=sys.stderr)
+            GLib.idle_add(self.cycle_recovery_required, generation)
+            return
+        except Exception as error:
             command = getattr(error, "cmd", [])
             step = Path(str(command[0])).name if command else "validation"
             print(f"Weighing failed: {type(error).__name__} step={step} "
@@ -708,10 +751,21 @@ class FieldScreen(Gtk.Window):
             return
         GLib.idle_add(self.weighing_saved, generation, grams, self.weighing.last_event_id)
 
+    def cycle_recovery_required(self, generation):
+        if generation == self.scan_generation:
+            self.cycle_needs_clear = True
+            self.empty_samples = self.loaded_samples = 0
+            self.has_load = False
+            self.stage = 'recovering'
+            self.display('', 'SAVE ERROR')
+        return False
+
     def weighing_started(self, generation, person):
         if generation == self.scan_generation:
             self.person = person
             self.stage = "weighing"
+            self.cycle_needs_clear = True
+            self.empty_samples = self.loaded_samples = 0
             self.display("", "PLEASE WAIT")
         return False
 
@@ -727,6 +781,8 @@ class FieldScreen(Gtk.Window):
         if generation == self.scan_generation:
             # record() returns only after metadata and JPEG are committed locally.
             self.stage = "success"
+            self.cycle_needs_clear = True
+            self.empty_samples = self.loaded_samples = 0
             self.current_event_id = event_id
             self.display(f"{grams / 1000:.3f}".rstrip("0").rstrip("."), "SUCCESS")
             self.background_sync()
@@ -743,10 +799,10 @@ class FieldScreen(Gtk.Window):
             self.settings()
             return True
         if event.keyval == Gdk.KEY_Escape:
-            if self.stage not in {"checking", "weighing", "success"}:
+            if self.stage not in {"checking", "weighing", "success", "recovering", "clearing"}:
                 self.reset()
             return True
-        if self.stage in {"checking", "weighing", "success"}:
+        if self.stage in {"checking", "weighing", "success", "recovering", "clearing"}:
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Tab):
             if not self.scan_buffer:

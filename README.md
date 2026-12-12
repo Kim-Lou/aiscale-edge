@@ -202,3 +202,7 @@ Edge 发送前处理 JPEG，上传文件最多 500,000 字节，长边最多 153
 python3 -m unittest discover -s tests/replay -p "*_test.py"
 python3 tests/replay/probe_smoke.py
 ```
+
+### v1.3.21 交易可靠性
+
+事件编号及待提交数据持久化，保存结果不明确时核对/重试同一笔记录。重启后需连续确认卸载；加载、卸载各需三次有效读数，拍照前后及期间复核重量。异常恢复、部署与限制见 [可靠性说明](deploy/k1mini/reliability/README.md)。安全加固仍暂停。
