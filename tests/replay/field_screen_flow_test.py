@@ -10,7 +10,7 @@ import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'deploy/k1mini'))
-from offline_weighing import normalize_qr_scan, timestamp
+from offline_weighing import CardPending, CardQueued, is_card_scan, WeightValidationError, normalize_qr_scan, timestamp
 from cycle_journal import CycleNeedsRecovery
 
 module = ast.parse((ROOT / 'deploy/k1mini/field-screen.py').read_text())
@@ -25,6 +25,8 @@ class ImmediateThread:
 
 namespace = dict(threading=types.SimpleNamespace(Thread=ImmediateThread), CycleNeedsRecovery=CycleNeedsRecovery, Gtk=types.SimpleNamespace(Window=object),
                  GLib=types.SimpleNamespace(idle_add=lambda f,*a: f(*a), timeout_add=later),
+                 WeightValidationError=WeightValidationError,
+                 CardPending=CardPending, CardQueued=CardQueued, is_card_scan=is_card_scan,
                  normalize_qr_scan=normalize_qr_scan, timestamp=timestamp,
                  urllib=urllib, subprocess=subprocess, sys=sys, Path=Path)
 exec(compile(ast.Module(body=[controller], type_ignores=[]), '<controller>', 'exec'), namespace)
@@ -60,6 +62,17 @@ class FlowTest(unittest.TestCase):
             self.s.finish_network(state, 'WIFI')
             self.s.network_label.set_text.assert_called_with(expected)
 
+    def test_inserted_cellular_status_overrides_wifi_badge(self):
+        self.s.network_label = Mock()
+        self.s.finish_network('online', 'WIFI', 'offline')
+        self.s.network_label.set_text.assert_called_with('4G ×')
+        self.s.network_label.set_tooltip_text.assert_called_with('4G: offline; system uplink: WIFI')
+        self.assertEqual(self.s.network_state, 'online')
+        self.s.finish_network('online', 'WIFI', 'online')
+        self.s.network_label.set_text.assert_called_with('4G ✓')
+        self.s.finish_network('online', 'WIFI')
+        self.s.network_label.set_text.assert_called_with('WIFI ✓')
+
     def test_language_changes_prompt_not_workflow(self):
         self.s.instruction = 'ACCESS DENIED\nSCAN AGAIN'
         self.s.english = False
@@ -68,8 +81,33 @@ class FlowTest(unittest.TestCase):
         self.s.english = True
         self.assertEqual(self.s.localized_instruction(), self.s.instruction)
 
+    def test_unknown_card_with_or_without_load_never_weighs(self):
+        for loaded, error, message in [(False, CardPending, 'PENDING APPROVAL'),
+                                       (True, CardQueued, 'OFFLINE / QUEUED')]:
+            self.s.has_load = loaded
+            self.s.stage = 'ready' if loaded else 'idle'
+            self.s.scan_buffer = '00123'
+            self.s.weighing.verify_card.side_effect = error
+            self.s.submit_scan()
+            self.assertEqual(self.s.instruction, message)
+        self.s.weighing.record.assert_not_called()
+        self.s.weighing.verify.assert_not_called()
+
+    def test_authorized_card_requires_load_and_records_once(self):
+        self.s.weighing.verify_card.return_value = ({"person":"Tester","kind":"card"}, "offline")
+        for loaded in (False, True):
+            self.s.has_load = loaded
+            self.s.stage = 'ready' if loaded else 'idle'
+            self.s.scan_buffer = '000123'
+            self.s.submit_scan()
+            if not loaded:
+                self.s.weighing.record.assert_not_called()
+        self.s.weighing.record.assert_called_once()
+        self.s.weighing.verify_card.assert_called_with('000123')
+        self.assertEqual(self.s.instruction, 'SUCCESS')
+
     def test_invalid_never_reads_scale_or_captures(self):
-        self.s.verify_scan('bad', 1)
+        self.s.verify_scan('bad\x00', 1)
         self.s.weighing.verify.assert_not_called()
         self.s.weighing.record.assert_not_called()
         self.assertEqual((self.s.stage,self.s.instruction), ('invalid','ACCESS DENIED\nSCAN AGAIN'))
@@ -132,7 +170,7 @@ class FlowTest(unittest.TestCase):
         self.s.presence_finished(1,0)
         self.assertEqual(self.s.instruction,'PLACE BIN')
         for _ in range(3): self.s.presence_finished(1,72800)
-        self.assertEqual(self.s.instruction,'SCAN CODE')
+        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
         self.assertEqual(self.s.reading,'')
         self.s.presence_finished(1,0)
         self.assertEqual(self.s.instruction,'PLACE BIN')
@@ -145,14 +183,14 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(self.s.instruction,'PLACE BIN')
             self.assertFalse(self.s.has_load)
         for _ in range(3): self.s.presence_finished(1,1001)
-        self.assertEqual(self.s.instruction,'SCAN CODE')
+        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
         self.assertTrue(self.s.has_load)
 
     def test_three_second_failure_recovers_without_recording(self):
         self.s.weighing_failed(1,'INVALID')
         callback,args=callbacks.pop()
         callback(*args)
-        self.assertEqual(self.s.instruction,'SCAN CODE')
+        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
         self.s.weighing.record.assert_not_called()
         self.s.stage='checking'
         self.s.retry_ready(1)
@@ -185,7 +223,7 @@ class FlowTest(unittest.TestCase):
         for stage in ('ready','checking','weighing','invalid'):
             self.s.stage=stage
             self.s.reading='72.8'
-            self.s.instruction='SCAN CODE' if stage=='ready' else 'VERIFYING' if stage=='checking' else 'INVALID'
+            self.s.instruction='SCAN OR TAP CARD' if stage=='ready' else 'VERIFYING' if stage=='checking' else 'INVALID'
             values=[]
             widget=Widget()
             def layout(value):

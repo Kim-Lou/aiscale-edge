@@ -17,6 +17,7 @@ SCALE_COUNT=''
 SCALE_CALIBRATION_REVISION='' # Optional identifier for the current calibration record
 
 CAMERA_HOST=''
+CAMERA_INTERFACE='end1' # Direct camera interface used for NTP commissioning
 CAMERA_PORT=''
 CAMERA_CHANNEL=''
 CAMERA_USER=''

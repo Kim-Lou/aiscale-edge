@@ -51,6 +51,28 @@ class CycleTest(unittest.TestCase):
   with closing(sqlite3.connect(self.w.database)) as db, db:
    rows=db.execute('select event_id,metadata from outbox').fetchall()
   self.assertEqual(rows,[(old,prepared.decode())]);self.assertEqual(self.captures,1)
+ def test_small_variation_uses_fixed_median_and_saves(self):
+  initial = iter((4750, 4900, 5050))
+  self.w.presence_grams = lambda: next(initial, self.weight)
+  def photo(settings, path):
+   self.photo(settings, path)
+   self.weight = 5200
+  self.w.capture_photo = photo
+  with patch('offline_weighing.subprocess.run', side_effect=self.enqueue), patch('offline_weighing.time.sleep'):
+   self.assertEqual(self.record(), 4900)
+  self.assertEqual((self.enqueues, self.captures), (1, 1))
+
+ def test_nearby_weight_over_maximum_is_rejected(self):
+  self.identity['max_weight_g'] = 4900
+  def photo(settings, path):
+   self.photo(settings, path)
+   self.weight = 4901
+  self.w.capture_photo = photo
+  with patch('offline_weighing.time.sleep'):
+   with self.assertRaisesRegex(ValueError, 'outside permitted range'):
+    self.record()
+  self.assertFalse(self.w.database.exists())
+
  def test_below_threshold_never_captures(self):
   self.weight=1000
   with self.assertRaises(ValueError):self.record()
@@ -69,7 +91,7 @@ class CycleTest(unittest.TestCase):
    with self.assertRaises(ValueError):self.record()
   self.assertFalse(self.w.database.exists())
  def test_changed_after_capture_is_not_saved(self):
-  def photo(settings,path):self.photo(settings,path);self.weight=5000
+  def photo(settings,path):self.photo(settings,path);self.weight=5201
   self.w.capture_photo=photo
   with patch('offline_weighing.time.sleep'):
    with self.assertRaises(ValueError):self.record()

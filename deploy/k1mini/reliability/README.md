@@ -10,7 +10,7 @@ Scope: first two reliability fixes approved 2026-12-12. No security service/fire
 | UI success follows confirmed local commit | Read back original metadata/photo hash from outbox before returning success | Post-commit lost-response and incomplete-save tests |
 | Restart cannot assume the bin was unloaded | Start in REMOVE BIN; require 3 consecutive valid readings <=1000 g before accepting scans | Controller recovery/invalid-reading tests |
 | Prepared data is never discarded to unblock UI | Staging photo/metadata fsynced before prepared marker; reconcile before clearing cycle | Corrupt stage blocks clear; unresolved commit blocks next scan |
-| Weight must exceed 1 kg through measurement/capture | 3 identical readings >1000 g and within identity max; precheck, camera-time monitor, 3 postchecks at the same rounded grams | Removal/replacement and after-photo change tests |
+| Weight must exceed 1 kg through measurement/capture | 3 readings >1000 g and within identity max, spanning at most 300 g; lock the median. Precheck, camera-time monitor and 3 postchecks use ±300 g against that fixed reference and still enforce both load limits. | Removal/replacement and after-photo change tests |
 | No simultaneous display/transaction owners | Nonblocking process flock for screen, cycle lock across record/clear, serial lock within app | Contended cycle lock test; runtime startup check |
 
 The SQLite outbox schema is unchanged. Original metadata and JPEG remain together in one durable row. Staging lives at `~/.local/share/aiscale-edge/weighing/current-cycle/`; do not delete it to clear an error. The screen process lock is `weighing/screen.lock`.

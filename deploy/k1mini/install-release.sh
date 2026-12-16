@@ -17,7 +17,7 @@ sdk="$store/sdk"
 if [[ "$mode" == full ]]; then
     sudo apt-get update
     sudo apt-get install -y build-essential python3 python3-gi python3-gi-cairo \
-        gir1.2-gtk-3.0 libsqlite3-dev libcurl4-openssl-dev libturbojpeg0-dev libssl-dev fontconfig fonts-noto-cjk \
+        gir1.2-gtk-3.0 libsqlite3-dev curl libcurl4-openssl-dev libturbojpeg0-dev libssl-dev fontconfig fonts-noto-cjk \
         wmctrl x11-xserver-utils network-manager-gnome
     if ! command -v xfce4-session >/dev/null; then
         sudo apt-get install -y xfce4
@@ -29,9 +29,6 @@ if [[ "$mode" == full ]]; then
     fi
     case "$manager" in
         lightdm.service)
-            sudo install -d /etc/lightdm/lightdm.conf.d
-            printf '[Seat:*]\nautologin-user=%s\nautologin-user-timeout=0\nautologin-session=xfce\n' "$(id -un)" |
-                sudo tee /etc/lightdm/lightdm.conf.d/95-aiscale-autologin.conf >/dev/null
             ;;
         slim.service)
             sudo cp -a /etc/slim.conf "/etc/slim.conf.aiscale.$(date +%Y%m%d-%H%M%S)"
@@ -96,6 +93,31 @@ Terminal=false
 DESKTOP
 fi
 
+# Persist the verified LightDM path even on existing images with a vendor X wrapper.
+if [[ $(systemctl show display-manager -p Id --value) == lightdm.service ]]; then
+    lightdm_config=/etc/lightdm/lightdm.conf.d/99-aiscale-xorg.conf
+    cat >"$stage/aiscale-lightdm.conf" <<LIGHTDM
+[Seat:*]
+autologin-user=$(id -un)
+autologin-user-timeout=0
+autologin-session=xfce
+user-session=xfce
+xserver-command=/usr/lib/xorg/Xorg -s 0 -dpms
+LIGHTDM
+    test -x /usr/lib/xorg/Xorg
+    if ! cmp -s "$stage/aiscale-lightdm.conf" "$lightdm_config"; then
+        sudo install -d /etc/lightdm/lightdm.conf.d
+        if [[ -e "$lightdm_config" ]]; then
+            sudo cp -a "$lightdm_config" "$lightdm_config.before-aiscale-$(date +%Y%m%d-%H%M%S)"
+        fi
+        sudo install -m 0644 "$stage/aiscale-lightdm.conf" "$lightdm_config"
+    fi
+fi
+
+if ! timeout 60 python3 -B "$release/deploy/k1mini/camera_time.py" --config "$config" --name "$name" --apply --if-configured; then
+    printf '%s\n' 'Camera setup incomplete. Run camera_time.py --name "$(hostname)" --apply after camera and board NTP are ready.' >&2
+fi
+
 chmod 0755 "$release/deploy/k1mini/start-installed-screen.sh"
 previous=$(readlink "$store/current" || true)
 switch_release() {
@@ -134,5 +156,5 @@ if [[ "$mode" == update ]]; then
         exit 1
     fi
 fi
-printf '%s: release installed; sign in to the desktop to activate: ' "$name"
+printf '%s: release installed; next desktop session will start AIScale: ' "$name"
 cat "$release/revision"

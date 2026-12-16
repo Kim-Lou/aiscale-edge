@@ -9,7 +9,7 @@ stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 cd "$root"
 mkdir -p "$stage/source/preview" "$stage/source/config"
-cp -R Makefile src deploy tools tests "$stage/source/"
+cp -R README.md Makefile src deploy tools tests "$stage/source/"
 cp config/k1mini.conf.example "$stage/source/config/"
 cp preview/DS-DIGIB-2.ttf "$stage/source/preview/"
 if [[ "$mode" == full ]]; then
@@ -28,5 +28,5 @@ if tar --version | head -1 | grep -q libarchive; then
     tar_options+=(--no-xattrs --no-acls --no-fflags)
 fi
 COPYFILE_DISABLE=1 tar "${tar_options[@]}" --exclude=.DS_Store --exclude='._*' \
-    --exclude=k1mini.conf -czf "$output" -C "$stage" .
+    --exclude=k1mini.conf --exclude=__pycache__ --exclude='*.pyc' -czf "$output" -C "$stage" .
 printf 'Created %s\n' "$output"

@@ -17,11 +17,11 @@ import time
 
 from device_pairing import heartbeat, pair, cloud_origin, parse_cloud_time
 from urllib.parse import urlsplit
-from network_indicator import uplink_label
+from network_indicator import cellular_status, uplink_label
 from wifi_settings import show_wifi
 from mouse_presence import mouse_present
 from display_preferences import load_english
-from offline_weighing import Weighing, normalize_qr_scan, timestamp
+from offline_weighing import CardPending, CardQueued, is_card_scan, WeightValidationError, Weighing, normalize_qr_scan, timestamp
 from cycle_journal import CycleNeedsRecovery
 
 import gi
@@ -32,7 +32,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.21"
+DISPLAY_VERSION = "1.3.29"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -73,6 +73,7 @@ class FieldScreen(Gtk.Window):
         self._instance_lock = os.fdopen(os.open(data / 'screen.lock', os.O_CREAT | os.O_RDWR, 0o600), 'w')
         fcntl.flock(self._instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.weighing = Weighing(self.pref.parent, data, Path(__file__).resolve().parents[2])
+        self.card_pending = False
         self.sync_pending = False
         id_file = self.pref.parent / "device-id"
         self.device_id = id_file.read_text().strip() if id_file.is_file() else "—"
@@ -156,6 +157,8 @@ class FieldScreen(Gtk.Window):
         GLib.timeout_add_seconds(3, self.refresh_diagnostics)
         GLib.timeout_add_seconds(HEARTBEAT_SECONDS, self.send_heartbeat)
         GLib.timeout_add_seconds(5, self.background_sync)
+        GLib.timeout_add_seconds(60, self.background_cards)
+        self.background_cards()
         GLib.timeout_add(750, self.poll_presence)
         self.poll_presence()
         self.background_sync()
@@ -257,7 +260,7 @@ class FieldScreen(Gtk.Window):
             threading.Thread(target=self.finish_unload, args=(generation,), daemon=True).start()
         elif self.stage not in {'success', 'recovering'}:
             self.stage = 'ready' if self.has_load else 'idle'
-            self.display('', 'SCAN CODE' if self.has_load else 'PLACE BIN')
+            self.display('', 'SCAN OR TAP CARD' if self.has_load else 'PLACE BIN')
         return False
 
     def finish_unload(self, generation):
@@ -285,7 +288,7 @@ class FieldScreen(Gtk.Window):
     def retry_ready(self, generation):
         if generation == self.scan_generation and self.stage in {"invalid", "error"}:
             self.stage = "ready" if self.has_load else "idle"
-            self.display("", "SCAN CODE" if self.has_load else "PLACE BIN")
+            self.display("", "SCAN OR TAP CARD" if self.has_load else "PLACE BIN")
             self.poll_presence()
         return False
 
@@ -293,7 +296,8 @@ class FieldScreen(Gtk.Window):
         return en if self.english else zh
 
     def localized_instruction(self):
-        translations = {"PLACE BIN": "请放桶", "SCAN CODE": "请扫码",
+        translations = {"PLACE BIN": "请放桶", "SCAN OR TAP CARD": "请扫码或刷卡",
+                        "PENDING APPROVAL": "待授权", "OFFLINE / QUEUED": "离线待上报",
                         "VERIFYING": "识别中", "PLEASE WAIT": "请稍候",
                         "SUCCESS": "成功", "REMOVE BIN": "请移走桶", "SAVE ERROR": "保存异常",
                         "ACCESS DENIED\nSCAN AGAIN": "身份无效\n请重新扫码", "ERROR": "错误"}
@@ -311,7 +315,7 @@ class FieldScreen(Gtk.Window):
         self.brand.set_tooltip_text(self.device_id)
         self.language_button.set_label(self.tr("中文", "EN"))
         self.settings_button.set_tooltip_text(self.tr("设置", "Settings"))
-        self.footer.set_text(self.tr("请使用扫码器 · Esc 清台", "Scan a QR code · Esc to clear"))
+        self.footer.set_text(self.tr("扫码或刷卡 · Esc 清台", "Scan QR or tap card · Esc to clear"))
         self.refresh_diagnostics()
 
     def diagnostic_rows(self):
@@ -414,16 +418,25 @@ class FieldScreen(Gtk.Window):
             label = uplink_label(self.pref.parent)
         except (OSError, ValueError, subprocess.SubprocessError):
             label = None
-        GLib.idle_add(self.finish_network, state, label)
+        try:
+            cellular = cellular_status(self.pref.parent)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            cellular = None
+        GLib.idle_add(self.finish_network, state, label, cellular)
 
-    def finish_network(self, state, label=None):
+    def finish_network(self, state, label=None, cellular=None):
         self.network_pending = False
         self.network_state = state
         text = {"online": "NET ON", "offline": "NET OFF", "local": "NET LOCAL",
                 "portal": "NET LOGIN", "unknown": "NET ?"}[state]
-        mark = " ✓" if state == "online" else " ×" if state in {"offline", "local", "portal"} else " ?"
-        self.network_label.set_text((label or text) + mark)
-        self.network_label.set_tooltip_text("Internet: " + state + "; uplink display priority LAN > WIFI > 4G; routing unchanged")
+        shown_state = cellular if cellular is not None else state
+        shown_label = "4G" if cellular is not None else label or text
+        mark = " ✓" if shown_state == "online" else " ×" if shown_state in {"offline", "local", "portal"} else " ?"
+        self.network_label.set_text(shown_label + mark)
+        if cellular is not None:
+            self.network_label.set_tooltip_text("4G: " + cellular + "; system uplink: " + (label or "unknown"))
+        else:
+            self.network_label.set_tooltip_text("Internet: " + state + "; uplink selected by the system (IPv4, then IPv6)")
         return False
 
     def send_heartbeat(self):
@@ -679,11 +692,11 @@ class FieldScreen(Gtk.Window):
         code, self.scan_buffer = self.scan_buffer, ""
         if not code:
             return False
-        if not self.has_load:
+        if self.stage not in {"idle", "ready", "invalid", "error"}:
+            return False
+        if not self.has_load and not is_card_scan(code):
             self.stage = "idle"
             self.display("", "PLACE BIN")
-            return False
-        if self.stage not in {"idle", "ready", "invalid", "error"}:
             return False
         self.stage = "checking"
         self.scan_generation += 1
@@ -691,6 +704,20 @@ class FieldScreen(Gtk.Window):
         self.display("", "VERIFYING")
         threading.Thread(target=self.verify_scan, args=(code, self.scan_generation), daemon=True).start()
         return False
+
+    def background_cards(self):
+        if not self.card_pending and (self.pref.parent / "device-token").is_file():
+            self.card_pending = True
+            threading.Thread(target=self.sync_cards, daemon=True).start()
+        return True
+
+    def sync_cards(self):
+        try:
+            self.weighing.refresh_cards()
+        except Exception as error:
+            print(f"Card sync unavailable: {type(error).__name__}", file=sys.stderr)
+        finally:
+            self.card_pending = False
 
     def background_sync(self):
         if not self.sync_pending and (self.pref.parent / "device-token").is_file():
@@ -718,20 +745,23 @@ class FieldScreen(Gtk.Window):
     def verify_scan(self, code, generation):
         scanned_at = timestamp()
         try:
-            code = normalize_qr_scan(code)
-        except ValueError:
-            print(f"Rejected QR input: length={len(code)}", file=sys.stderr)
-            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+            if is_card_scan(code):
+                identity, mode = self.weighing.verify_card(code)
+            else:
+                identity, mode = self.weighing.verify(normalize_qr_scan(code))
+        except CardPending:
+            GLib.idle_add(self.weighing_failed, generation, "PENDING APPROVAL")
             return
-        try:
-            identity, mode = self.weighing.verify(code)
-        except urllib.error.HTTPError as error:
-            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+        except CardQueued:
+            GLib.idle_add(self.weighing_failed, generation, "OFFLINE / QUEUED")
             return
         except Exception:
             GLib.idle_add(self.weighing_failed, generation, "INVALID")
             return
         if generation != self.scan_generation:
+            return
+        if not self.has_load:
+            GLib.idle_add(self.weighing_failed, generation, "PLACE BIN")
             return
         GLib.idle_add(self.weighing_started, generation, identity["person"])
         try:
@@ -740,6 +770,10 @@ class FieldScreen(Gtk.Window):
         except CycleNeedsRecovery as error:
             print(f'Local commit requires recovery: {type(error).__name__}', file=sys.stderr)
             GLib.idle_add(self.cycle_recovery_required, generation)
+            return
+        except WeightValidationError as error:
+            print(f"Weighing failed: step={error.stage} reason={error}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "ERROR")
             return
         except Exception as error:
             command = getattr(error, "cmd", [])
@@ -771,9 +805,9 @@ class FieldScreen(Gtk.Window):
 
     def weighing_failed(self, generation, message):
         if generation == self.scan_generation:
-            self.stage = "invalid" if message == "INVALID" else "error"
+            self.stage = "error" if message == "ERROR" else "invalid"
             self.person = ""
-            self.display("", "ACCESS DENIED\nSCAN AGAIN" if message == "INVALID" else "ERROR")
+            self.display("", "ACCESS DENIED\nSCAN AGAIN" if message == "INVALID" else message)
             GLib.timeout_add(3000, self.retry_ready, generation)
         return False
 
@@ -813,10 +847,9 @@ class FieldScreen(Gtk.Window):
             return True
         value = Gdk.keyval_to_unicode(event.keyval)
         if value and chr(value).isprintable():
-            if not self.has_load:
-                return True
-            self.stage = "ready"
-            self.display("", "SCAN CODE")
+            if self.has_load:
+                self.stage = "ready"
+                self.display("", "SCAN OR TAP CARD")
             if self.timer:
                 GLib.source_remove(self.timer)
             self.scan_buffer += chr(value)
