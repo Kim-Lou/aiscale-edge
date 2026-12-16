@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
+import time
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -16,6 +17,8 @@ from cycle_journal import CycleNeedsRecovery
 
 module = ast.parse((ROOT / 'deploy/k1mini/field-screen.py').read_text())
 controller = next(n for n in module.body if isinstance(n, ast.ClassDef))
+display_version = next(ast.literal_eval(n.value) for n in module.body if isinstance(n, ast.Assign)
+                       and isinstance(n.targets[0], ast.Name) and n.targets[0].id == 'DISPLAY_VERSION')
 callbacks = []
 def later(delay, callback, *args):
     callbacks.append((callback, args))
@@ -63,6 +66,19 @@ class FlowTest(unittest.TestCase):
         for state, expected in [('online', 'WIFI ✓'), ('local', 'WIFI ×'), ('portal', 'WIFI ×'), ('unknown', 'WIFI ?')]:
             self.s.finish_network(state, 'WIFI')
             self.s.network_label.set_text.assert_called_with(expected)
+
+    def test_heartbeat_sends_running_screen_version_and_does_not_interrupt_weighing(self):
+        self.s.pref = Path('/test/display-language')
+        self.s.stage = 'weighing'
+        self.s.instruction = 'WEIGHING'
+        self.s.finish_heartbeat = Mock()
+        send = Mock(side_effect=TimeoutError())
+        self.assertRegex(display_version, r'^[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$')
+        with patch.dict(namespace, time=time, heartbeat=send, DISPLAY_VERSION=display_version):
+            self.s.check_heartbeat()
+        send.assert_called_once_with(self.s.pref.parent, edge_version=display_version)
+        self.assertEqual(self.s.finish_heartbeat.call_args.args[:2], (None, False))
+        self.assertEqual((self.s.stage, self.s.instruction), ('weighing', 'WEIGHING'))
 
     def test_inserted_cellular_status_overrides_wifi_badge(self):
         self.s.network_label = Mock()

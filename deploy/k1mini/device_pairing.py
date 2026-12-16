@@ -77,13 +77,15 @@ def parse_cloud_time(value):
     return parsed
 
 
-def heartbeat(config, allow_loopback_http=False):
+def heartbeat(config, allow_loopback_http=False, *, edge_version=None):
     origin = cloud_origin(config, allow_loopback_http)
     device = (config / "device-id").read_text().strip()
     token = (config / "device-token").read_text().strip()
     if not re.fullmatch(r"[a-f0-9]{64}", token):
         raise ValueError("Invalid device key")
-    receipt = post(origin, "/api/v2/device/heartbeat", {}, token)
+    # The field screen supplies its running version. A preview has no installed version.
+    payload = {"edge_version": edge_version} if edge_version else {}
+    receipt = post(origin, "/api/v2/device/heartbeat", payload, token)
     if receipt["device_id"] != device or not isinstance(receipt["last_seen_at"], str):
         raise ValueError("Invalid heartbeat response")
     parse_cloud_time(receipt["last_seen_at"])

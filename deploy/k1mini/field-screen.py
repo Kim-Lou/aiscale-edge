@@ -32,7 +32,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.30"
+DISPLAY_VERSION = "1.3.31"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -493,7 +493,7 @@ class FieldScreen(Gtk.Window):
         receipt = None
         denied = False
         try:
-            receipt = heartbeat(self.pref.parent)
+            receipt = heartbeat(self.pref.parent, edge_version=DISPLAY_VERSION)
         except urllib.error.HTTPError as error:
             denied = error.code in (401, 403)
             error.close()

@@ -50,10 +50,16 @@ class SettingsNetworkTest(unittest.TestCase):
             for name, value in [('cloud-url','https://example.test'),('device-id','scale002'),('device-token','a'*64)]:
                 (config/name).write_text(value)
             receipt = {'device_id':'scale002','last_seen_at':'2026-12-10T08:33:53.663Z'}
-            with patch('device_pairing.post', return_value=receipt):
+            with patch('device_pairing.post', return_value=receipt) as post:
                 self.assertEqual(heartbeat(config), receipt)
+                post.assert_called_once_with('https://example.test', '/api/v2/device/heartbeat', {}, 'a'*64)
+                self.assertEqual(heartbeat(config, edge_version='1.3.31'), receipt)
+                post.assert_called_with('https://example.test', '/api/v2/device/heartbeat',
+                                        {'edge_version': '1.3.31'}, 'a'*64)
+                receipt['edge_version']='1.3.31'
+                self.assertEqual(heartbeat(config, edge_version='1.3.31'), receipt)
                 receipt['device_id']='scale001'
-                with self.assertRaises(ValueError): heartbeat(config)
+                with self.assertRaises(ValueError): heartbeat(config, edge_version='1.3.31')
 
     def test_only_wifi_profiles_and_preserve_colons(self):
         result = SimpleNamespace(stdout='wifi-id:802-11-wireless:Office: WiFi\nlan-id:802-3-ethernet:Camera\n')
