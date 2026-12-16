@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import socket
 import sqlite3
 import struct
 import subprocess
@@ -25,9 +24,6 @@ from cycle_journal import CycleJournal, CycleNeedsRecovery
 
 
 WEIGHT_TOLERANCE_G = 300
-
-
-CARD_TTL = 24 * 3600
 
 
 class CardPending(Exception):
@@ -45,9 +41,12 @@ def is_card_scan(code):
 
 
 class WeightValidationError(ValueError):
-    def __init__(self, stage, reason):
+    """Keep the operator-facing failure code independent of the diagnostic text."""
+
+    def __init__(self, stage, reason, *, code):
         super().__init__(reason)
         self.stage = stage
+        self.code = code
 
 
 def read_hardware_config(config_dir):
@@ -73,6 +72,8 @@ class Weighing:
         self.database = data / "weighing.db"
         self.cycle = CycleJournal(data)
         self._cloud_lock = threading.Lock()
+        self._lookup_lock = threading.Lock()
+        self._report_lock = threading.Lock()
         self._serial_lock = threading.Lock()
 
     def _credentials(self):
@@ -96,31 +97,59 @@ class Weighing:
     def _save_cache(self, scope, path, snapshot):
         save_pending(path, json.dumps({"scope": scope, "snapshot": snapshot}))
 
-    def _invalidate(self):
-        self.cache.unlink(missing_ok=True)
-        self.cards.unlink(missing_ok=True)
-
     @staticmethod
     def _validate_identity(identity):
-        return (isinstance(identity["person"], str) and bool(identity["person"].strip())
+        return (isinstance(identity, dict) and isinstance(identity.get("person"), str)
+                and bool(identity["person"].strip()) and isinstance(identity.get("user_id"), str)
                 and bool(re.fullmatch(r"[0-9a-f-]{36}", identity["user_id"])))
+
+    @staticmethod
+    def _valid_context(value, scope):
+        return (isinstance(value, dict) and value.get("device_id") == scope[1]
+                and isinstance(value.get("station_id"), str) and bool(value["station_id"].strip())
+                and type(value.get("max_weight_g")) is int and value["max_weight_g"] > 0)
+
+    def _cached_identity(self, scope, path, digest, kind):
+        # Writers atomically replace a complete file. Never wait for an HTTP request
+        # (including a stalled background refresh) to read the last good snapshot.
+        snapshot = self._read_cache(scope, path)
+        if not self._valid_context(snapshot, scope) or not isinstance(snapshot.get("badges"), list):
+            return None
+        for badge in snapshot["badges"]:
+            if isinstance(badge, dict) and badge.get("digest") == digest and self._validate_identity(badge):
+                context = {k: snapshot[k] for k in ("device_id", "station_id", "max_weight_g")}
+                return {**context, "person": badge["person"], "user_id": badge["user_id"], "kind": kind}
+        return None
+
+    def _remember_identity(self, scope, path, digest, identity, card):
+        context = {k: identity[k] for k in ("device_id", "station_id", "max_weight_g")}
+        snapshot = self._read_cache(scope, path)
+        if not self._valid_context(snapshot, scope) or not isinstance(snapshot.get("badges"), list):
+            snapshot = {**context, "badges": []}
+        elif any(snapshot[k] != v for k, v in context.items()):
+            # A single lookup cannot change the station or load limit for other
+            # operators. Wait for the next full list to persist the new context.
+            return
+        snapshot["badges"] = [b for b in snapshot["badges"] if isinstance(b, dict) and b.get("digest") != digest]
+        badge = dict(person=identity["person"], user_id=identity["user_id"], digest=digest)
+        if card:
+            badge["cached_at"] = time.time()  # Keep snapshots readable by v1.3.29 on rollback.
+        snapshot["badges"].append(badge)
+        self._save_cache(scope, path, snapshot)
 
     def refresh(self, card=False):
         kind = "card" if card else "qr"
         path = self.cards if card else self.cache
         with self._cloud_lock:
             origin, token, scope = self._credentials()
-            try:
-                snapshot = post(origin, f"/api/v2/device/{kind}-snapshot", {}, token,
-                                limit=8 * 1024 * 1024)
-            except HTTPError as error:
-                if error.code in (401, 403):
-                    self._invalidate()
-                raise
-            if snapshot["device_id"] != scope[1] or not all(
-                self._validate_identity(badge) and re.fullmatch(r"[0-9a-f]{64}", badge["digest"])
-                for badge in snapshot["badges"]
-            ):
+            # Only a complete, validated list (possibly empty) revokes existing
+            # grants. An HTTP failure, including 401/403, supplies no replacement.
+            snapshot = post(origin, f"/api/v2/device/{kind}-snapshot", {}, token,
+                            limit=8 * 1024 * 1024)
+            if (self._credentials()[2] != scope or not self._valid_context(snapshot, scope)
+                    or not isinstance(snapshot.get("badges"), list)
+                    or not all(self._validate_identity(b) and isinstance(b.get("digest"), str)
+                               and re.fullmatch(r"[0-9a-f]{64}", b["digest"]) for b in snapshot["badges"])):
                 raise ValueError("invalid authorization snapshot")
             if card:
                 for badge in snapshot["badges"]:
@@ -141,16 +170,20 @@ class Weighing:
             except HTTPError as error:
                 if error.code != 403:
                     raise
+                error.close()
 
     def _report(self, scope, code, pending):
-        codes = self._read_cache(scope, self.reports) or []
-        if pending and code not in codes:
-            codes.append(code)
-        elif not pending and code in codes:
-            codes.remove(code)
-        else:
-            return
-        self._save_cache(scope, self.reports, codes)
+        with self._report_lock:
+            if self._credentials()[2] != scope:
+                raise ValueError("device changed")
+            codes = self._read_cache(scope, self.reports) or []
+            if pending and code not in codes:
+                codes.append(code)
+            elif not pending and code in codes:
+                codes.remove(code)
+            else:
+                return
+            self._save_cache(scope, self.reports, codes)
 
     def verify_card(self, code, report_scope=None):
         if not is_card_scan(code):
@@ -160,67 +193,67 @@ class Weighing:
     def verify(self, code, card=False, report_scope=None):
         kind = "card" if card else "qr"
         path = self.cards if card else self.cache
+        _, token, scope = self._credentials()
+        digest = (hmac.new(token.encode(), code.encode(), hashlib.sha256).hexdigest()
+                  if card else hashlib.sha256(code.encode()).hexdigest())
+        # A foreground scan uses the most recent grant for this device, including
+        # across restarts and prolonged outages. Deferred reports must reach Cloud.
+        if report_scope is None:
+            cached = self._cached_identity(scope, path, digest, kind)
+            if cached is not None:
+                return cached, "offline"
+            # Bound outstanding lookups when an operator rescans on a slow link.
+            if not self._lookup_lock.acquire(blocking=False):
+                if card:
+                    self._report(scope, code, True)
+                    raise CardQueued()
+                raise ValueError("another online lookup is pending")
+        elif scope != report_scope:
+            raise ValueError("device changed")
+        try:
+            return self._verify_online(code, card, scope, digest, report_scope is not None)
+        finally:
+            if report_scope is None:
+                self._lookup_lock.release()
+
+    def _verify_online(self, code, card, scope, digest, replay):
+        kind = "card" if card else "qr"
+        path = self.cards if card else self.cache
         with self._cloud_lock:
-            origin, token, scope = self._credentials()
-            if report_scope is not None and scope != report_scope:
+            origin, token, current = self._credentials()
+            if current != scope:
                 raise ValueError("device changed")
-            digest = (hmac.new(token.encode(), code.encode(), hashlib.sha256).hexdigest()
-                      if card else hashlib.sha256(code.encode()).hexdigest())
+            if not replay:
+                # A refresh may have granted this identity while the lookup waited.
+                cached = self._cached_identity(scope, path, digest, kind)
+                if cached is not None:
+                    return cached, "offline"
             try:
                 identity = post(origin, f"/api/v2/device/verify-{kind}-session", {"code": code}, token)
             except HTTPError as error:
-                if error.code == 401:
-                    self._invalidate()
-                if error.code == 403:
-                    snapshot = self._read_cache(scope, path)
-                    if snapshot:
-                        snapshot["badges"] = [b for b in snapshot["badges"] if b["digest"] != digest]
-                        self._save_cache(scope, path, snapshot)
-                    if card:
-                        try:
-                            reason = json.loads(error.read(4096)).get("error")
-                        except (ValueError, AttributeError):
-                            reason = None
-                        if reason in ("card_pending", "card_denied"):
-                            self._report(scope, code, False)
-                        if reason == "card_pending":
-                            raise CardPending() from None
-                if card and (error.code >= 500 or error.code in (404, 429)):
+                if card and error.code == 403:
+                    try:
+                        reason = json.loads(error.read(4096)).get("error")
+                    except (ValueError, AttributeError):
+                        reason = None
+                    if reason in ("card_pending", "card_denied"):
+                        self._report(scope, code, False)
+                    if reason == "card_pending":
+                        error.close()
+                        raise CardPending() from None
+                elif card and (error.code >= 500 or error.code in (401, 404, 429)):
                     self._report(scope, code, True)
                 raise
-            except (URLError, TimeoutError, ConnectionError) as error:
-                reason = error.reason if isinstance(error, URLError) else error
-                disconnected = isinstance(reason, (TimeoutError, socket.gaierror, ConnectionError)) or (
-                    isinstance(reason, OSError) and reason.errno in {
-                        errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ECONNREFUSED,
-                        errno.ECONNRESET, errno.ETIMEDOUT,
-                    })
-                if not disconnected or report_scope is not None:
-                    raise
-                snapshot = self._read_cache(scope, path)
-                if snapshot and snapshot["device_id"] == scope[1]:
-                    for badge in snapshot["badges"]:
-                        if badge["digest"] != digest:
-                            continue
-                        if card and not 0 <= time.time() - badge["cached_at"] < CARD_TTL:
-                            break
-                        context = {k: snapshot[k] for k in ("device_id", "station_id", "max_weight_g")}
-                        return {**badge, **context, "kind": kind}, "offline"
-                if card:
+            except (URLError, TimeoutError, ConnectionError):
+                if card and not replay:
                     self._report(scope, code, True)
                     raise CardQueued() from None
                 raise
-            if identity.get("device_id") != scope[1] or not self._validate_identity(identity):
+            if (self._credentials()[2] != scope or not self._valid_context(identity, scope)
+                    or not self._validate_identity(identity)):
                 raise ValueError("invalid cloud identity response")
+            self._remember_identity(scope, path, digest, identity, card)
             if card:
-                context = {k: identity[k] for k in ("device_id", "station_id", "max_weight_g")}
-                snapshot = self._read_cache(scope, path)
-                if not snapshot or any(snapshot[k] != v for k, v in context.items()):
-                    snapshot = {**context, "badges": []}
-                snapshot["badges"] = [b for b in snapshot["badges"] if b["digest"] != digest]
-                snapshot["badges"].append(dict(person=identity["person"], user_id=identity["user_id"],
-                                               digest=digest, cached_at=time.time()))
-                self._save_cache(scope, path, snapshot)
                 self._report(scope, code, False)
             return {**identity, "kind": kind}, "online"
 
@@ -283,10 +316,12 @@ class Weighing:
                 raise ValueError("Camera helper returned no successful receipt")
             source = Path(receipt[1]) / "capture.jpg"
             if not source.is_absolute() or source.stat().st_mtime < started - 1:
-                raise ValueError("Camera helper returned stale image")
+                raise WeightValidationError('capture_image', 'Camera helper returned stale image',
+                                            code='invalid_photo')
             image = source.read_bytes()
             if not (image.startswith(b"\xff\xd8") and image.endswith(b"\xff\xd9")):
-                raise ValueError("Camera helper returned invalid JPEG")
+                raise WeightValidationError('capture_image', 'Camera helper returned invalid JPEG',
+                                            code='invalid_photo')
             photo.write_bytes(image)
             return
         sdk = Path(settings.get("HCNET_SDK") or self.release.parent.parent / "sdk") / "MakeAll"
@@ -363,21 +398,29 @@ class Weighing:
                 raise
 
     def _record_cycle(self, event_id, identity, mode, scanned_at, cancelled):
-        settings = self._hardware_config()
+        try:
+            settings = self._hardware_config()
+        except (ValueError, OSError) as error:
+            raise WeightValidationError('config', 'Cannot read hardware configuration',
+                                        code='configuration') from error
         maximum = identity['max_weight_g']
 
         def checked_weight(stage, reference=None):
             if cancelled():
-                raise WeightValidationError(stage, 'Weighing cancelled')
+                raise WeightValidationError(stage, 'Weighing cancelled', code='cancelled')
             try:
                 reading = self.presence_grams()
             except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
-                raise WeightValidationError(stage, f'Scale read failed ({type(error).__name__})') from error
-            if not 1000 < reading <= maximum:
-                raise WeightValidationError(stage, 'Load removed or outside permitted range')
+                raise WeightValidationError(stage, f'Scale read failed ({type(error).__name__})',
+                                            code='scale_read') from error
+            if reading <= 1000:
+                raise WeightValidationError(stage, 'Load at or below 1 kg', code='load_missing')
+            if reading > maximum:
+                raise WeightValidationError(stage, 'Load outside permitted range', code='over_limit')
             if reference is not None and abs(reading - reference) > WEIGHT_TOLERANCE_G:
                 raise WeightValidationError(
-                    stage, f'Weight changed: locked {reference} g, measured {reading} g')
+                    stage, f'Weight changed: locked {reference} g, measured {reading} g',
+                    code='weight_changed')
             return reading
 
         deadline = time.monotonic() + 25
@@ -390,7 +433,7 @@ class Weighing:
                 break
             time.sleep(0.25)
         else:
-            raise WeightValidationError('stabilize', 'No stable load above 1 kg')
+            raise WeightValidationError('stabilize', 'No stable load above 1 kg', code='unstable')
         weighed_at = timestamp()
 
         with tempfile.TemporaryDirectory(dir=self.data) as temp:
@@ -409,7 +452,8 @@ class Weighing:
                         return
                     except Exception as error:
                         watch_error = WeightValidationError(
-                            'during_capture', f'Scale check failed ({type(error).__name__})')
+                            'during_capture', f'Scale check failed ({type(error).__name__})',
+                            code='scale_read')
                         return
                     stopped.wait(0.25)
 
@@ -418,21 +462,34 @@ class Weighing:
             requested_at = timestamp()
             try:
                 self.capture_photo(settings, photo)
+            except WeightValidationError:
+                raise
+            except (subprocess.TimeoutExpired, TimeoutError) as error:
+                raise WeightValidationError('capture', 'Camera timed out', code='capture_timeout') from error
+            except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+                if isinstance(error, OSError) and error.errno in {errno.ENOSPC, errno.EDQUOT, errno.EROFS}:
+                    raise
+                raise WeightValidationError('capture', f'Capture failed ({type(error).__name__})',
+                                            code='capture_failed') from error
             finally:
                 stopped.set()
                 watcher.join(timeout=5)
             received_at = timestamp()
             if watcher.is_alive():
-                raise WeightValidationError('during_capture', 'Scale check did not finish')
+                raise WeightValidationError('during_capture', 'Scale check did not finish', code='scale_read')
             if watch_error is not None:
                 raise watch_error
             for index in range(3):
                 checked_weight('after_capture', grams)
                 if index < 2:
                     time.sleep(0.25)
-            image = photo.read_bytes()
+            try:
+                image = photo.read_bytes()
+            except OSError as error:
+                raise WeightValidationError('capture_image', 'Cannot read captured photo',
+                                            code='invalid_photo') from error
             if not (image.startswith(b'\xff\xd8') and image.endswith(b'\xff\xd9')):
-                raise WeightValidationError('capture_image', 'Invalid capture image')
+                raise WeightValidationError('capture_image', 'Invalid capture image', code='invalid_photo')
             event = {
                 'schema_version': 2, 'event_id': event_id,
                 **{key: identity[key] for key in ('device_id', 'station_id', 'user_id')},

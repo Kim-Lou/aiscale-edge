@@ -82,12 +82,59 @@ class OfflineWeighingTest(unittest.TestCase):
             self.assertEqual((identity["user_id"], mode), (self.badge["user_id"], "offline"))
             with self.assertRaises(URLError):
                 restarted.verify("another-code")
-        with patch("offline_weighing.post", side_effect=HTTPError("", 403, "", {}, None)):
-            with self.assertRaises(HTTPError):
-                restarted.verify(self.code)
+        with patch("offline_weighing.post", return_value={**self.snapshot, "badges": []}):
+            restarted.refresh()
         with patch("offline_weighing.post", side_effect=self.offline):
             with self.assertRaises(URLError):
                 restarted.verify(self.code)
+
+    def test_online_qr_grant_is_available_without_any_network_after_restart(self):
+        context = {k: v for k, v in self.snapshot.items() if k != "badges"}
+        identity = {**context, "person": self.badge["person"], "user_id": self.badge["user_id"]}
+        with patch("offline_weighing.post", return_value=identity):
+            self.assertEqual(self.edge.verify(self.code)[1], "online")
+        self.assertNotIn(self.code, self.edge.cache.read_text())
+        restarted = Weighing(self.root, self.root / "data", self.root)
+        with patch("offline_weighing.post", side_effect=AssertionError("unexpected HTTP")):
+            self.assertEqual(restarted.verify(self.code), ({**identity, "kind": "qr"}, "offline"))
+
+    def test_bad_refresh_does_not_replace_last_good_snapshot(self):
+        self.refresh(self.snapshot)
+        for invalid in (None, {**self.snapshot, "badges": {}}, {**self.snapshot, "station_id": ""},
+                        {**self.snapshot, "max_weight_g": 0}, {**self.snapshot, "device_id": "edge-2"},
+                        {**self.snapshot, "badges": [None]}):
+            with self.assertRaises(ValueError):
+                self.refresh(invalid)
+        with HTTPError("", 503, "", {}, None) as unavailable, patch("offline_weighing.post", side_effect=unavailable):
+            with self.assertRaises(HTTPError):
+                self.edge.refresh()
+        with patch("offline_weighing.post", side_effect=AssertionError("unexpected HTTP")):
+            self.assertEqual(self.edge.verify(self.code)[1], "offline")
+
+    def test_unsuccessful_sync_or_lookup_never_erases_grants(self):
+        self.refresh(self.snapshot)
+        with patch("offline_weighing.post", return_value=self.snapshot):
+            self.edge.refresh(card=True)
+        files = [self.edge.cache, self.edge.cards]
+        before = [path.read_bytes() for path in files]
+        for status in (401, 403, 503):
+            for request in (self.edge.refresh, self.edge.refresh_cards, lambda: self.edge.verify("unknown"),
+                            lambda: self.edge.verify_card("unknown")):
+                with HTTPError("", status, "", {}, None) as denied, patch("offline_weighing.post", side_effect=denied):
+                    with self.assertRaises(HTTPError):
+                        request()
+                self.assertEqual([path.read_bytes() for path in files], before)
+        with patch("offline_weighing.post", side_effect=AssertionError("unexpected HTTP")):
+            self.assertEqual(self.edge.verify(self.code)[1], "offline")
+
+    def test_single_grant_does_not_erase_other_operators_when_limits_change(self):
+        self.refresh(self.snapshot)
+        before = self.edge.cache.read_bytes()
+        single = {**self.snapshot, **self.badge, "max_weight_g": 200000}
+        with patch("offline_weighing.post", return_value=single):
+            self.assertEqual(self.edge.verify("second")[1], "online")
+        self.assertEqual(self.edge.cache.read_bytes(), before)
+        self.assertEqual(self.edge.verify(self.code)[0]["max_weight_g"], 50000)
 
     def test_full_refresh_and_credential_rotation(self):
         self.refresh(self.snapshot)

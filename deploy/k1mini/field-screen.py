@@ -32,7 +32,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.29"
+DISPLAY_VERSION = "1.3.30"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 
@@ -74,6 +74,7 @@ class FieldScreen(Gtk.Window):
         fcntl.flock(self._instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.weighing = Weighing(self.pref.parent, data, Path(__file__).resolve().parents[2])
         self.card_pending = False
+        self.qr_pending = False
         self.sync_pending = False
         id_file = self.pref.parent / "device-id"
         self.device_id = id_file.read_text().strip() if id_file.is_file() else "—"
@@ -197,7 +198,7 @@ class FieldScreen(Gtk.Window):
             context.move_to(-bounds.x, -bounds.y)
             PangoCairo.show_layout(context, text)
             context.restore()
-        error = self.stage in {"invalid", "error"} or self.instruction == "SAVE ERROR"
+        error = self.stage in {"invalid", "error"} or self.instruction in {"SAVE FAILED", "SCALE READ FAILED"}
         color = (.75, .08, .08) if error else (0, 0, 0)
         has_weight = bool(self.reading) and self.stage == "success"
         if has_weight:
@@ -258,9 +259,15 @@ class FieldScreen(Gtk.Window):
             self.stage = 'clearing'
             self.has_load = False
             threading.Thread(target=self.finish_unload, args=(generation,), daemon=True).start()
-        elif self.stage not in {'success', 'recovering'}:
+        elif self.stage == 'recovering':
+            if self.instruction != 'SAVE FAILED':
+                self.display('', 'SCALE READ FAILED' if grams is None else 'REMOVE BIN')
+        elif self.stage != 'success':
             self.stage = 'ready' if self.has_load else 'idle'
-            self.display('', 'SCAN OR TAP CARD' if self.has_load else 'PLACE BIN')
+            if grams is None:
+                self.display('', 'SCALE READ FAILED')
+            else:
+                self.display('', 'SCAN QR / TAP CARD' if self.has_load else 'PLACE BIN')
         return False
 
     def finish_unload(self, generation):
@@ -282,26 +289,60 @@ class FieldScreen(Gtk.Window):
             self.reset()
         else:
             self.stage = 'recovering'
-            self.display('', 'SAVE ERROR')
+            self.display('', 'SAVE FAILED')
         return False
 
     def retry_ready(self, generation):
         if generation == self.scan_generation and self.stage in {"invalid", "error"}:
             self.stage = "ready" if self.has_load else "idle"
-            self.display("", "SCAN OR TAP CARD" if self.has_load else "PLACE BIN")
+            self.display("", "SCAN QR / TAP CARD" if self.has_load else "PLACE BIN")
             self.poll_presence()
         return False
 
     def tr(self, zh, en):
         return en if self.english else zh
 
+    WEIGHING_FAILURES = {
+        "configuration": "CHECK DEVICE SETTINGS",
+        "cancelled": "WEIGHING CANCELLED",
+        "scale_read": "SCALE READ FAILED",
+        "load_missing": "LOAD TOO LOW",
+        "over_limit": "WEIGHT LIMIT EXCEEDED",
+        "unstable": "WEIGHT UNSTABLE",
+        "weight_changed": "WEIGHT CHANGED",
+        "capture_timeout": "CAMERA TIMEOUT",
+        "capture_failed": "CAPTURE FAILED",
+        "invalid_photo": "INVALID PHOTO",
+    }
+    TRANSLATIONS = {
+        "PLACE BIN": "请放桶",
+        "SCAN QR / TAP CARD": "请扫码或刷卡",
+        "VERIFYING": "验证中",
+        "WEIGHING": "称重中",
+        "SUCCESS": "称重成功",
+        "REMOVE BIN": "请移走桶",
+        "PENDING APPROVAL": "等待授权",
+        "OFFLINE / QUEUED": "离线待上报",
+        "ACCESS DENIED\nTRY AGAIN": "未授权，请重试",
+        "DEVICE NOT AUTHORIZED": "设备未授权",
+        "NETWORK UNAVAILABLE": "网络连接失败",
+        "VERIFICATION FAILED": "验证失败，请重试",
+        "CHECK DEVICE SETTINGS": "请检查设备配置",
+        "WEIGHING CANCELLED": "称重已取消",
+        "SCALE READ FAILED": "读秤失败",
+        "LOAD TOO LOW": "重量不足，请放好桶",
+        "WEIGHT LIMIT EXCEEDED": "重量超限",
+        "WEIGHT UNSTABLE": "重量不稳定",
+        "WEIGHT CHANGED": "重量波动超限",
+        "CAMERA TIMEOUT": "拍照超时",
+        "CAPTURE FAILED": "拍照失败",
+        "INVALID PHOTO": "照片无效",
+        "SAVE FAILED": "保存失败",
+        "WEIGHING FAILED": "称重失败",
+    }
+
     def localized_instruction(self):
-        translations = {"PLACE BIN": "请放桶", "SCAN OR TAP CARD": "请扫码或刷卡",
-                        "PENDING APPROVAL": "待授权", "OFFLINE / QUEUED": "离线待上报",
-                        "VERIFYING": "识别中", "PLEASE WAIT": "请稍候",
-                        "SUCCESS": "成功", "REMOVE BIN": "请移走桶", "SAVE ERROR": "保存异常",
-                        "ACCESS DENIED\nSCAN AGAIN": "身份无效\n请重新扫码", "ERROR": "错误"}
-        return self.instruction if self.english else translations.get(self.instruction, self.instruction)
+        return self.instruction if self.english else self.TRANSLATIONS.get(self.instruction, self.instruction)
 
     def toggle_language(self, *_):
         self.english = not self.english
@@ -455,6 +496,7 @@ class FieldScreen(Gtk.Window):
             receipt = heartbeat(self.pref.parent)
         except urllib.error.HTTPError as error:
             denied = error.code in (401, 403)
+            error.close()
         except (OSError, ValueError, KeyError):
             pass
         GLib.idle_add(self.finish_heartbeat, receipt, denied, sent_at)
@@ -639,6 +681,8 @@ class FieldScreen(Gtk.Window):
                     self.last_heartbeat_sent = None
                     self.last_heartbeat = None
                     self.send_heartbeat()
+                    self.background_cards()
+                    self.background_sync()
                 if dialog.get_visible():
                     status.set_text(message)
                     connect.set_sensitive(True)
@@ -672,7 +716,7 @@ class FieldScreen(Gtk.Window):
     def display(self, reading, instruction):
         self.reading, self.instruction = reading, instruction
         self.weight.queue_draw()
-        self.prompt.set_text(instruction)
+        self.prompt.set_text(self.localized_instruction())
 
     def reset(self):
         if self.timer:
@@ -715,15 +759,33 @@ class FieldScreen(Gtk.Window):
         try:
             self.weighing.refresh_cards()
         except Exception as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
             print(f"Card sync unavailable: {type(error).__name__}", file=sys.stderr)
         finally:
             self.card_pending = False
 
     def background_sync(self):
-        if not self.sync_pending and (self.pref.parent / "device-token").is_file():
+        if not (self.pref.parent / "device-token").is_file():
+            return True
+        # A slow upload must not delay grants or revocations, and vice versa.
+        if not self.qr_pending:
+            self.qr_pending = True
+            threading.Thread(target=self.sync_qr, daemon=True).start()
+        if not self.sync_pending:
             self.sync_pending = True
             threading.Thread(target=self.sync_weighing, daemon=True).start()
         return True
+
+    def sync_qr(self):
+        try:
+            self.weighing.refresh()
+        except (OSError, ValueError, KeyError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+            print(f"QR snapshot unavailable: {type(error).__name__}", file=sys.stderr)
+        finally:
+            self.qr_pending = False
 
     def sync_weighing(self):
         # Queue upload is independent of QR-cache refresh and the operator screen.
@@ -731,10 +793,6 @@ class FieldScreen(Gtk.Window):
             self.weighing.sync()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"Outbox sync unavailable: {error}", file=sys.stderr)
-        try:
-            self.weighing.refresh()
-        except (OSError, ValueError, KeyError) as error:
-            print(f"QR snapshot unavailable: {type(error).__name__}", file=sys.stderr)
         finally:
             GLib.idle_add(self.sync_finished)
 
@@ -755,15 +813,22 @@ class FieldScreen(Gtk.Window):
         except CardQueued:
             GLib.idle_add(self.weighing_failed, generation, "OFFLINE / QUEUED")
             return
-        except Exception:
-            GLib.idle_add(self.weighing_failed, generation, "INVALID")
+        except urllib.error.HTTPError as error:
+            message = {401: "DEVICE NOT AUTHORIZED", 403: "ACCESS DENIED\nTRY AGAIN"}.get(
+                error.code, "VERIFICATION FAILED")
+            error.close()
+            GLib.idle_add(self.weighing_failed, generation, message)
             return
-        if generation != self.scan_generation:
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            GLib.idle_add(self.weighing_failed, generation, "NETWORK UNAVAILABLE")
             return
-        if not self.has_load:
-            GLib.idle_add(self.weighing_failed, generation, "PLACE BIN")
+        except Exception as error:
+            print(f"Verification failed: {type(error).__name__}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation, "VERIFICATION FAILED")
             return
-        GLib.idle_add(self.weighing_started, generation, identity["person"])
+        GLib.idle_add(self.weighing_started, generation, identity, mode, scanned_at)
+
+    def record_weighing(self, generation, identity, mode, scanned_at):
         try:
             grams = self.weighing.record(identity, mode, scanned_at,
                                          lambda: generation != self.scan_generation)
@@ -772,8 +837,9 @@ class FieldScreen(Gtk.Window):
             GLib.idle_add(self.cycle_recovery_required, generation)
             return
         except WeightValidationError as error:
-            print(f"Weighing failed: step={error.stage} reason={error}", file=sys.stderr)
-            GLib.idle_add(self.weighing_failed, generation, "ERROR")
+            print(f"Weighing failed: step={error.stage} code={error.code} reason={error}", file=sys.stderr)
+            GLib.idle_add(self.weighing_failed, generation,
+                          self.WEIGHING_FAILURES.get(error.code, "WEIGHING FAILED"))
             return
         except Exception as error:
             command = getattr(error, "cmd", [])
@@ -781,7 +847,9 @@ class FieldScreen(Gtk.Window):
             print(f"Weighing failed: {type(error).__name__} step={step} "
                   f"timeout={getattr(error, 'timeout', None)} "
                   f"exit={getattr(error, 'returncode', None)}", file=sys.stderr)
-            GLib.idle_add(self.weighing_failed, generation, "ERROR")
+            # Sensor and camera errors are classified at source. Remaining I/O is local storage.
+            save_failure = isinstance(error, OSError) or step == "aiscale-edge"
+            GLib.idle_add(self.weighing_failed, generation, "SAVE FAILED" if save_failure else "WEIGHING FAILED")
             return
         GLib.idle_add(self.weighing_saved, generation, grams, self.weighing.last_event_id)
 
@@ -791,23 +859,30 @@ class FieldScreen(Gtk.Window):
             self.empty_samples = self.loaded_samples = 0
             self.has_load = False
             self.stage = 'recovering'
-            self.display('', 'SAVE ERROR')
+            self.display('', 'SAVE FAILED')
         return False
 
-    def weighing_started(self, generation, person):
-        if generation == self.scan_generation:
-            self.person = person
-            self.stage = "weighing"
-            self.cycle_needs_clear = True
-            self.empty_samples = self.loaded_samples = 0
-            self.display("", "PLEASE WAIT")
+    def weighing_started(self, generation, identity, mode, scanned_at):
+        # Serialize the handoff with HID input on the GTK thread. A late answer
+        # for a superseded scan must never start a second weighing.
+        if generation != self.scan_generation or self.stage != "checking":
+            return False
+        if not self.has_load:
+            return self.weighing_failed(generation, "PLACE BIN")
+        self.person = identity["person"]
+        self.stage = "weighing"
+        self.cycle_needs_clear = True
+        self.empty_samples = self.loaded_samples = 0
+        self.display("", "WEIGHING")
+        threading.Thread(target=self.record_weighing,
+                         args=(generation, identity, mode, scanned_at), daemon=True).start()
         return False
 
     def weighing_failed(self, generation, message):
         if generation == self.scan_generation:
-            self.stage = "error" if message == "ERROR" else "invalid"
+            self.stage = "error" if self.stage == "weighing" else "invalid"
             self.person = ""
-            self.display("", "ACCESS DENIED\nSCAN AGAIN" if message == "INVALID" else message)
+            self.display("", message)
             GLib.timeout_add(3000, self.retry_ready, generation)
         return False
 
@@ -836,7 +911,7 @@ class FieldScreen(Gtk.Window):
             if self.stage not in {"checking", "weighing", "success", "recovering", "clearing"}:
                 self.reset()
             return True
-        if self.stage in {"checking", "weighing", "success", "recovering", "clearing"}:
+        if self.stage in {"weighing", "success", "recovering", "clearing"}:
             return True
         if event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter, Gdk.KEY_Tab):
             if not self.scan_buffer:
@@ -847,9 +922,13 @@ class FieldScreen(Gtk.Window):
             return True
         value = Gdk.keyval_to_unicode(event.keyval)
         if value and chr(value).isprintable():
+            if self.stage == "checking":
+                # A slow lookup for an unknown card cannot hold up the next local scan.
+                self.scan_generation += 1
+                self.stage = "ready" if self.has_load else "idle"
             if self.has_load:
                 self.stage = "ready"
-                self.display("", "SCAN OR TAP CARD")
+                self.display("", "SCAN QR / TAP CARD")
             if self.timer:
                 GLib.source_remove(self.timer)
             self.scan_buffer += chr(value)

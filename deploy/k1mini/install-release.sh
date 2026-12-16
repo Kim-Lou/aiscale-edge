@@ -28,7 +28,8 @@ if [[ "$mode" == full ]]; then
         manager=$(systemctl show display-manager -p Id --value)
     fi
     case "$manager" in
-        lightdm.service)
+        lightdm.service|aiscale-kiosk.service)
+            # Keep an existing dedicated AIScale session as the boot entry.
             ;;
         slim.service)
             sudo cp -a /etc/slim.conf "/etc/slim.conf.aiscale.$(date +%Y%m%d-%H%M%S)"

@@ -1,11 +1,12 @@
 """Exercise actual GTK controller methods without display or hardware access."""
 import ast
+from io import BytesIO
 from pathlib import Path
 import subprocess
 import sys
 import types
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import urllib.error
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +42,7 @@ class FlowTest(unittest.TestCase):
         self.s.english = True
         self.s.person = ''
         self.s.reading = ''
+        self.s.instruction = 'VERIFYING'
         self.s.has_load = True
         self.s.empty_samples = self.s.loaded_samples = 0
         self.s.cycle_needs_clear = False
@@ -74,10 +76,10 @@ class FlowTest(unittest.TestCase):
         self.s.network_label.set_text.assert_called_with('WIFI ✓')
 
     def test_language_changes_prompt_not_workflow(self):
-        self.s.instruction = 'ACCESS DENIED\nSCAN AGAIN'
+        self.s.instruction = 'ACCESS DENIED\nTRY AGAIN'
         self.s.english = False
-        self.assertEqual(self.s.localized_instruction(), '身份无效\n请重新扫码')
-        self.assertEqual(self.s.instruction, 'ACCESS DENIED\nSCAN AGAIN')
+        self.assertEqual(self.s.localized_instruction(), '未授权，请重试')
+        self.assertEqual(self.s.instruction, 'ACCESS DENIED\nTRY AGAIN')
         self.s.english = True
         self.assertEqual(self.s.localized_instruction(), self.s.instruction)
 
@@ -110,23 +112,70 @@ class FlowTest(unittest.TestCase):
         self.s.verify_scan('bad\x00', 1)
         self.s.weighing.verify.assert_not_called()
         self.s.weighing.record.assert_not_called()
-        self.assertEqual((self.s.stage,self.s.instruction), ('invalid','ACCESS DENIED\nSCAN AGAIN'))
+        self.assertEqual((self.s.stage,self.s.instruction), ('invalid','VERIFICATION FAILED'))
 
     def test_rejected_or_failed_identity_never_records(self):
-        for error in (urllib.error.HTTPError('',403,'',{},None), OSError('offline')):
+        for error, expected in [
+            (urllib.error.HTTPError('', 403, '', {}, BytesIO()), 'ACCESS DENIED\nTRY AGAIN'),
+            (urllib.error.HTTPError('', 401, '', {}, BytesIO()), 'DEVICE NOT AUTHORIZED'),
+            (urllib.error.HTTPError('', 503, '', {}, BytesIO()), 'VERIFICATION FAILED'),
+            (urllib.error.URLError('offline'), 'NETWORK UNAVAILABLE'),
+            (TimeoutError(), 'NETWORK UNAVAILABLE'),
+            (ValueError('invalid response'), 'VERIFICATION FAILED'),
+        ]:
             with self.subTest(error=error):
+                self.s.stage = 'checking'
                 self.s.weighing.verify.side_effect = error
                 self.s.verify_scan('A'*43,1)
                 self.s.weighing.record.assert_not_called()
-                self.assertEqual(self.s.instruction,'ACCESS DENIED\nSCAN AGAIN')
+                self.assertEqual(self.s.instruction, expected)
+                self.assertEqual(self.s.reading, '')
+
+    def test_operator_text(self):
+        for en, zh in [
+            ('SCAN QR / TAP CARD', '请扫码或刷卡'), ('VERIFYING', '验证中'),
+            ('WEIGHING', '称重中'), ('SUCCESS', '称重成功'),
+            ('PENDING APPROVAL', '等待授权'), ('SAVE FAILED', '保存失败'),
+            ('ACCESS DENIED\nTRY AGAIN', '未授权，请重试'),
+        ]:
+            self.s.instruction = en
+            self.s.english = True
+            self.assertEqual(self.s.localized_instruction(), en)
+            self.s.english = False
+            self.assertEqual(self.s.localized_instruction(), zh)
+
+    def test_rfid_access_denied_can_retry(self):
+        self.s.weighing.verify_card.side_effect = urllib.error.HTTPError('', 403, '', {}, BytesIO())
+        self.s.verify_scan('00123', 1)
+        self.assertEqual(self.s.instruction, 'ACCESS DENIED\nTRY AGAIN')
+        self.s.weighing.record.assert_not_called()
+        callback, args = callbacks.pop()
+        callback(*args)
+        self.assertEqual(self.s.instruction, 'SCAN QR / TAP CARD')
 
     def test_cancelled_verification_never_records(self):
         self.s.verify_scan('A'*43,0)
         self.s.weighing.record.assert_not_called()
 
+    def test_local_scan_supersedes_slow_lookup_and_late_reply_cannot_start_weighing(self):
+        self.s.timer = 0
+        self.s.weighing.verify_card.return_value = ({"person": "Local"}, "offline")
+        keys = types.SimpleNamespace(KEY_F1=1, KEY_F2=2, KEY_Escape=3, KEY_Return=4, KEY_KP_Enter=5,
+                                     KEY_Tab=6, keyval_to_unicode=lambda key: key)
+        with patch.dict(namespace, Gdk=keys), patch.object(namespace['GLib'], 'source_remove', create=True):
+            for key in (ord("0"), ord("1"), keys.KEY_Return):
+                self.s.key_pressed(None, types.SimpleNamespace(keyval=key))
+        self.s.weighing.verify_card.assert_called_once_with("01")
+        self.s.weighing_started(1, {"person": "Late"}, "online", "earlier")
+        self.s.weighing_failed(1, 'NETWORK UNAVAILABLE')
+        self.s.weighing.record.assert_called_once()
+        self.assertEqual(self.s.weighing.record.call_args.args[:2], ({"person": "Local"}, "offline"))
+        self.assertEqual((self.s.instruction, self.s.reading), ('SUCCESS', '72.8'))
+
     def test_duplicate_burst_success_means_local_save(self):
         def record(*args):
             self.assertEqual(self.s.stage,'weighing')
+            self.assertEqual(self.s.instruction,'WEIGHING')
             self.assertEqual(self.s.reading,'')
             self.assertEqual(len(args),4)  # No live-weight callback before local save.
             return 72800
@@ -146,31 +195,87 @@ class FlowTest(unittest.TestCase):
         self.s.sync_pending=True
         self.s.weighing.sync.side_effect=OSError('offline')
         self.s.weighing.refresh.side_effect=OSError('offline')
+        self.s.qr_pending=True
+        self.s.sync_qr()
+        self.assertFalse(self.s.qr_pending)
+        self.assertTrue(self.s.sync_pending)
         self.s.sync_weighing()
         self.s.weighing.sync.assert_called_once()
         self.s.weighing.refresh.assert_called_once()
         self.assertEqual((self.s.instruction,self.s.reading),('SUCCESS','72.8'))
         self.assertFalse(self.s.sync_pending)
 
+    def test_slow_upload_and_slow_qr_refresh_do_not_gate_each_other(self):
+        self.s.pref = Mock()
+        self.s.pref.parent = Path(__file__).parent
+        self.s.sync_pending, self.s.qr_pending = True, False
+        with patch.object(Path, 'is_file', return_value=True):
+            Screen.background_sync(self.s)
+            self.s.weighing.refresh.assert_called_once()
+            self.s.weighing.sync.assert_not_called()
+            self.s.sync_pending, self.s.qr_pending = False, True
+            Screen.background_sync(self.s)
+            self.s.weighing.refresh.assert_called_once()
+            self.s.weighing.sync.assert_called_once()
+
     def test_local_save_failure_never_displays_weight(self):
         self.s.weighing.record.side_effect=subprocess.CalledProcessError(1,['aiscale-edge','enqueue'])
         self.s.verify_scan('A'*43,1)
-        self.assertEqual((self.s.instruction,self.s.reading),('ERROR',''))
+        self.assertEqual((self.s.instruction,self.s.reading),('SAVE FAILED',''))
         self.s.background_sync.assert_not_called()
 
-    def test_capture_failure_does_not_show_done_or_upload(self):
-        self.s.weighing.record.side_effect=OSError('camera down')
+    def test_faults_use_specific_messages_without_exposing_readings(self):
+        for code, en, zh in [
+            ('scale_read', 'SCALE READ FAILED', '读秤失败'),
+            ('over_limit', 'WEIGHT LIMIT EXCEEDED', '重量超限'),
+            ('load_missing', 'LOAD TOO LOW', '重量不足，请放好桶'),
+            ('unstable', 'WEIGHT UNSTABLE', '重量不稳定'),
+            ('weight_changed', 'WEIGHT CHANGED', '重量波动超限'),
+            ('capture_failed', 'CAPTURE FAILED', '拍照失败'),
+            ('capture_timeout', 'CAMERA TIMEOUT', '拍照超时'),
+            ('invalid_photo', 'INVALID PHOTO', '照片无效'),
+            ('configuration', 'CHECK DEVICE SETTINGS', '请检查设备配置'),
+            ('cancelled', 'WEIGHING CANCELLED', '称重已取消'),
+        ]:
+            with self.subTest(code=code):
+                self.s.stage='checking'
+                self.s.weighing.record.side_effect=WeightValidationError('test', 'diagnostic only', code=code)
+                self.s.verify_scan('A'*43,1)
+                self.assertEqual((self.s.stage,self.s.instruction,self.s.reading),('error',en,''))
+                self.s.english = False
+                self.assertEqual(self.s.localized_instruction(), zh)
+                self.s.background_sync.assert_not_called()
+                self.assertEqual(len(callbacks),1)
+                callback, args = callbacks.pop()
+                callback(*args)
+                self.assertEqual(self.s.stage, 'ready')
+
+    def test_no_reading_is_not_an_empty_scale(self):
+        self.s.stage='idle'
+        self.s.presence_finished(1,None)
+        self.assertEqual(self.s.instruction,'SCALE READ FAILED')
+        self.assertFalse(self.s.has_load)
+        self.s.presence_finished(1,0)
+        self.assertEqual(self.s.instruction,'PLACE BIN')
+        self.s.stage='recovering'
+        self.s.cycle_needs_clear=True
+        self.s.display('', 'SAVE FAILED')
+        self.s.presence_finished(1,None)
+        self.assertEqual(self.s.instruction,'SAVE FAILED')
+        self.s.weighing.finish_unloaded_cycle.assert_not_called()
+
+    def test_unclassified_failure_does_not_claim_camera_or_storage_fault(self):
+        self.s.weighing.record.side_effect=RuntimeError('opaque')
         self.s.verify_scan('A'*43,1)
-        self.assertEqual(self.s.instruction,'ERROR')
+        self.assertEqual(self.s.instruction, 'WEIGHING FAILED')
         self.s.background_sync.assert_not_called()
-        self.assertEqual(len(callbacks),1)
 
     def test_empty_scale_and_loaded_scale(self):
         self.s.stage='idle'
         self.s.presence_finished(1,0)
         self.assertEqual(self.s.instruction,'PLACE BIN')
         for _ in range(3): self.s.presence_finished(1,72800)
-        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
+        self.assertEqual(self.s.instruction,'SCAN QR / TAP CARD')
         self.assertEqual(self.s.reading,'')
         self.s.presence_finished(1,0)
         self.assertEqual(self.s.instruction,'PLACE BIN')
@@ -183,14 +288,14 @@ class FlowTest(unittest.TestCase):
             self.assertEqual(self.s.instruction,'PLACE BIN')
             self.assertFalse(self.s.has_load)
         for _ in range(3): self.s.presence_finished(1,1001)
-        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
+        self.assertEqual(self.s.instruction,'SCAN QR / TAP CARD')
         self.assertTrue(self.s.has_load)
 
     def test_three_second_failure_recovers_without_recording(self):
-        self.s.weighing_failed(1,'INVALID')
+        self.s.weighing_failed(1,'ACCESS DENIED\nTRY AGAIN')
         callback,args=callbacks.pop()
         callback(*args)
-        self.assertEqual(self.s.instruction,'SCAN OR TAP CARD')
+        self.assertEqual(self.s.instruction,'SCAN QR / TAP CARD')
         self.s.weighing.record.assert_not_called()
         self.s.stage='checking'
         self.s.retry_ready(1)
@@ -223,7 +328,7 @@ class FlowTest(unittest.TestCase):
         for stage in ('ready','checking','weighing','invalid'):
             self.s.stage=stage
             self.s.reading='72.8'
-            self.s.instruction='SCAN OR TAP CARD' if stage=='ready' else 'VERIFYING' if stage=='checking' else 'INVALID'
+            self.s.instruction='SCAN QR / TAP CARD' if stage=='ready' else 'VERIFYING' if stage=='checking' else 'VERIFICATION FAILED'
             values=[]
             widget=Widget()
             def layout(value):
@@ -248,15 +353,16 @@ class FlowTest(unittest.TestCase):
 
     def test_pending_save_failure_blocks_next_round(self):
         self.s.stage='recovering'; self.s.cycle_needs_clear=True
+        self.s.display('', 'REMOVE BIN')
         self.s.weighing.finish_unloaded_cycle.side_effect=OSError('disk full')
         for _ in range(3): self.s.presence_finished(1,0)
-        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE ERROR'))
+        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE FAILED'))
         self.assertTrue(self.s.cycle_needs_clear)
 
     def test_unknown_commit_cannot_enter_normal_retry(self):
         self.s.weighing.record.side_effect=CycleNeedsRecovery('unknown')
         self.s.verify_scan('A'*43,1)
-        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE ERROR'))
+        self.assertEqual((self.s.stage,self.s.instruction),('recovering','SAVE FAILED'))
         self.s.retry_ready(1)
         self.assertEqual(self.s.stage,'recovering')
 

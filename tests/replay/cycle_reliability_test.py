@@ -1,10 +1,10 @@
 """Fault injection at the local commit boundary and physical-load checks; no live hardware."""
 from pathlib import Path
 from contextlib import closing
-import sys,tempfile,unittest,json,sqlite3,subprocess,threading
+import errno,sys,tempfile,unittest,json,sqlite3,subprocess,threading
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'deploy/k1mini'))
-from offline_weighing import Weighing
+from offline_weighing import Weighing, WeightValidationError
 from cycle_journal import CycleNeedsRecovery
 
 class CycleTest(unittest.TestCase):
@@ -26,6 +26,13 @@ class CycleTest(unittest.TestCase):
    db.execute('insert or ignore into outbox values (?,?,?)',(event['event_id'],metadata,photo))
   return subprocess.CompletedProcess(args,0)
  def record(self):return self.w.record(self.identity,'online','2026-12-12T00:00:00Z',lambda:False)
+ def assert_fault(self,code,stage):
+  with patch('offline_weighing.time.sleep'),patch('offline_weighing.subprocess.run') as enqueue:
+   with self.assertRaises(WeightValidationError) as caught:self.record()
+   self.assertEqual((caught.exception.code,caught.exception.stage),(code,stage))
+   enqueue.assert_not_called()
+  self.assertFalse(self.w.database.exists())
+  self.assertEqual(self.w.cycle.read()['state'],'active')
  def test_saved_cycle_reuses_id_after_restart(self):
   with patch('offline_weighing.subprocess.run',side_effect=self.enqueue),patch('offline_weighing.time.sleep'):
    self.assertEqual(self.record(),4900);original=self.w.last_event_id
@@ -64,37 +71,82 @@ class CycleTest(unittest.TestCase):
 
  def test_nearby_weight_over_maximum_is_rejected(self):
   self.identity['max_weight_g'] = 4900
-  def photo(settings, path):
-   self.photo(settings, path)
-   self.weight = 4901
-  self.w.capture_photo = photo
-  with patch('offline_weighing.time.sleep'):
-   with self.assertRaisesRegex(ValueError, 'outside permitted range'):
-    self.record()
-  self.assertFalse(self.w.database.exists())
+  self.weight = 4901
+  self.assert_fault('over_limit','stabilize')
+  self.assertEqual(self.captures,0)
+  owner=threading.current_thread()
+  self.weight=4900
+  def read():return self.weight if threading.current_thread() is owner else 4900
+  def photo(settings,path):self.photo(settings,path);self.weight=4901
+  self.w.presence_grams=read;self.w.capture_photo=photo
+  self.assert_fault('over_limit','after_capture')
 
  def test_below_threshold_never_captures(self):
-  self.weight=1000
-  with self.assertRaises(ValueError):self.record()
-  self.assertEqual(self.captures,0);self.assertFalse(self.w.database.exists())
+  for grams in (999,1000):
+   self.weight=grams
+   with self.subTest(grams=grams):self.assert_fault('load_missing','stabilize')
+  self.assertEqual(self.captures,0)
+ def test_unstable_weight_times_out_at_25_seconds(self):
+  with patch('offline_weighing.time.monotonic',side_effect=[0,0,0.25,0.5,24.99,25]), \
+       patch.object(self.w,'presence_grams',side_effect=[4900,5201,4900,5201]) as read:
+   self.assert_fault('unstable','stabilize')
+   self.assertEqual(read.call_count,4)
+  self.assertEqual(self.captures,0)
+ def test_scale_read_failure_does_not_start_capture(self):
+  with patch.object(self.w,'presence_grams',side_effect=subprocess.TimeoutExpired(['serial-probe'],4)):
+   self.assert_fault('scale_read','stabilize')
+  self.assertEqual(self.captures,0)
+ def test_changed_before_capture_is_not_saved(self):
+  with patch.object(self.w,'presence_grams',side_effect=[4900,4900,4900,4599]):
+   self.assert_fault('weight_changed','before_capture')
+  self.assertEqual(self.captures,0)
  def test_removed_during_capture_is_not_saved_even_if_replaced(self):
   observed=threading.Event()
   def read():
-   if self.weight==0:observed.set()
-   return self.weight
+   reading=self.weight
+   if reading==0:observed.set()
+   return reading
   def photo(settings,path):
    self.weight=0
    self.assertTrue(observed.wait(2))
    self.weight=4900;self.photo(settings,path)
   self.w.presence_grams=read;self.w.capture_photo=photo
-  with patch('offline_weighing.time.sleep'):
-   with self.assertRaises(ValueError):self.record()
-  self.assertFalse(self.w.database.exists())
+  self.assert_fault('load_missing','during_capture')
+ def test_changed_during_capture_is_not_saved(self):
+  owner=threading.current_thread()
+  observed=threading.Event()
+  def read():
+   if threading.current_thread() is owner:return 4900
+   observed.set()
+   return 5201
+  def photo(settings,path):
+   self.assertTrue(observed.wait(2))
+   self.photo(settings,path)
+  self.w.presence_grams=read;self.w.capture_photo=photo
+  self.assert_fault('weight_changed','during_capture')
  def test_changed_after_capture_is_not_saved(self):
+  owner=threading.current_thread()
+  def read():return self.weight if threading.current_thread() is owner else 4900
   def photo(settings,path):self.photo(settings,path);self.weight=5201
-  self.w.capture_photo=photo
-  with patch('offline_weighing.time.sleep'):
-   with self.assertRaises(ValueError):self.record()
+  self.w.presence_grams=read;self.w.capture_photo=photo
+  self.assert_fault('weight_changed','after_capture')
+ def test_capture_failures_have_specific_codes(self):
+  for failure,code in ((OSError('camera unavailable'),'capture_failed'),
+                       (subprocess.TimeoutExpired(['capture'],65),'capture_timeout')):
+   with self.subTest(code=code),patch.object(self.w,'capture_photo',side_effect=failure):
+    self.assert_fault(code,'capture')
+ def test_invalid_or_missing_photo_is_not_saved(self):
+  for image in (b'not a jpeg',None):
+   with self.subTest(image=image):
+    def photo(settings,path):
+     if image is not None:path.write_bytes(image)
+    self.w.capture_photo=photo
+    self.assert_fault('invalid_photo','capture_image')
+ def test_photo_disk_full_is_not_reported_as_camera_failure(self):
+  error=OSError(errno.ENOSPC,'disk full')
+  with patch.object(self.w,'capture_photo',side_effect=error),patch('offline_weighing.time.sleep'):
+   with self.assertRaises(OSError) as caught:self.record()
+   self.assertEqual(caught.exception.errno,errno.ENOSPC)
   self.assertFalse(self.w.database.exists())
  def test_second_process_cannot_start_overlapping_cycle(self):
   other=Weighing(self.root,self.root/'data',self.root)
