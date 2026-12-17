@@ -51,24 +51,24 @@ bash deploy/k1mini/package-release.sh full /tmp/aiscale-full.tgz
 bash deploy/k1mini/rollout-release.sh full /tmp/aiscale-full.tgz
 ```
 
-完整包包含源码、现场屏、字体、海康 ARM64 SDK 和安装脚本。首次部署在板上通过 Ubuntu 软件源安装系统依赖，需要可访问软件源及 `sudo` 权限。安装程序编译主程序和两个探针，验证命令行和模拟回放，并设置桌面自动登录和现场屏启动。现场设备参数仍由各板的 `~/.config/aiscale-edge` 管理。安装后在空闲时重启，确认开机自动进入 AIScale、HDMI 显示和设备接入。
+完整包包含源码、现场屏、字体、海康 ARM64 SDK 和安装脚本。首次部署在板上通过 Ubuntu 软件源安装系统依赖，需要可访问软件源及 `sudo` 权限。安装程序编译主程序和两个探针，验证命令行和模拟回放，并配置现场屏启动。现场设备参数仍由各板的 `~/.config/aiscale-edge` 管理。安装后在空闲时重启，确认开机自动进入 AIScale、HDMI 显示和设备接入。
 
 ### 从 GitHub 更新两台设备
 
 发布到 GitHub 的 `main` 后，在 Mac 上运行 `bash deploy/k1mini/update-from-github.sh`。它下载并打印同一个提交号，用首次安装留在板上的 SDK 重新编译主程序和探针，同时更新现场屏。更新包不包含本地未提交的修改。新版构建和回放通过后才切换 `~/.local/share/aiscale-edge/current`；已有图形会话时验证现场屏窗口，并在验证失败时恢复旧版本。
 
-### 产品开机与屏幕常亮
+### v1.3.32 专用称重屏
 
-已切换为 `aiscale-kiosk.service` 的设备由 systemd 直接启动 Xorg 和 AIScale，跳过 LightDM。v1.3.30 更新和完整安装均保留现有专用入口。专用服务由系统独立维护，应用包不会在其他设备上自动切换启动方式。只读检查时运行以下命令，确认显示入口是 `aiscale-kiosk.service`，LightDM 未运行且 AIScale 窗口尺寸为 1024×600。若重试计数增加，检查 Xorg 日志和专用服务状态。
+已配对的 scale001、scale002 使用同一发布包。完整安装和标准升级会在空闲时通过 sudo 切换显示服务，直接启动 FBDEV、xfwm4 和 AIScale，跳过登录页。首次安装尚未配对时保留桌面配对入口，完成配对后再执行标准升级。显示服务启动时不依赖网络。更新时请保持秤空闲，关闭其他桌面程序。
+
+从 Mac 只升级指定设备时，可覆盖 DHCP 地址。升级成功后另行安排空闲时重启验收。
 
 ```sh
-systemctl show display-manager.service lightdm.service -p Id -p ActiveState -p NRestarts
-DISPLAY=:0 wmctrl -lGp
+bash deploy/k1mini/package-release.sh update /tmp/aiscale-update.tgz
+SCALE001_HOST=192.168.1.121 bash deploy/k1mini/rollout-release.sh update /tmp/aiscale-update.tgz scale001
 ```
 
-v1.3.23 的 K1 MINI LightDM 安装及更新流程写入 `/etc/lightdm/lightdm.conf.d/99-aiscale-xorg.conf`，设置板端账号自动进入 XFCE，再由桌面自动启动 AIScale。Xorg 直接启动并关闭空闲屏保与 DPMS。现场屏启动时也关闭 XFCE 屏保和空闲熄屏。更新需要变更系统配置时由板端 `sudo` 授权，安装过程无需重启显示服务。若先前存在同名配置，安装器会备份到相邻的 `.before-aiscale-日期时间` 文件。
-
-验收时在空闲期关机再开机，确认无需输入密码即可进入 AIScale，并空闲至少 15 分钟确认常亮。遇到显示异常可将上面的备份恢复到原路径，或在首次安装该配置时将新文件移出 LightDM 配置目录，再重启 LightDM。显示器自身的待机设置需要在显示器上关闭。
+[显示服务依赖、验收与回退](deploy/k1mini/kiosk/README.md)
 
 ### 4G 开通与验收
 

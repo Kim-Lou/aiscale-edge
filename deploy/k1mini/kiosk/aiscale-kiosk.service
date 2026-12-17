@@ -1,0 +1,16 @@
+[Unit]
+Description=AIScale dedicated display
+After=systemd-user-sessions.service getty@tty7.service plymouth-quit.service
+Conflicts=lightdm.service getty@tty7.service plymouth-quit.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+RuntimeDirectory=aiscale-kiosk
+RuntimeDirectoryPreserve=restart
+Environment=XAUTHORITY=/run/aiscale-kiosk/auth
+ExecStartPre=/usr/local/lib/aiscale-kiosk/prepare.sh
+ExecStart=/usr/local/lib/aiscale-kiosk/display.sh
+Restart=always
+RestartSec=2
+TimeoutStopSec=8

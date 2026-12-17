@@ -32,7 +32,7 @@ gi.require_version("PangoCairo", "1.0")
 gi.require_foreign("cairo")
 from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 
-DISPLAY_VERSION = "1.3.31"
+DISPLAY_VERSION = "1.3.32"
 HEARTBEAT_SECONDS = 60
 HEARTBEAT_TIMEOUT = 300
 

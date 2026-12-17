@@ -11,6 +11,16 @@ store="$HOME/.local/share/aiscale-edge"
 config="$HOME/.config/aiscale-edge"
 autostart="$HOME/.config/autostart"
 mkdir -p "$store/releases" "$config" "$autostart"
+kiosk=false
+if [[ $name =~ ^scale00[12]$ && $(id -un) == kickpi ]]; then
+    if [[ -f "$config/device-id" ]]; then
+        [[ $(cat "$config/device-id") == "$name" ]] || { echo "Device ID mismatch" >&2; exit 1; }
+        kiosk=true
+    elif [[ $mode == update ]]; then
+        echo 'Missing device-id. Pair this board before updating.' >&2
+        exit 1
+    fi
+fi
 exec 9>"$store/update.lock"
 flock -n 9
 sdk="$store/sdk"
@@ -95,7 +105,7 @@ DESKTOP
 fi
 
 # Persist the verified LightDM path even on existing images with a vendor X wrapper.
-if [[ $(systemctl show display-manager -p Id --value) == lightdm.service ]]; then
+if [[ $kiosk == false && $(systemctl show display-manager -p Id --value) == lightdm.service ]]; then
     lightdm_config=/etc/lightdm/lightdm.conf.d/99-aiscale-xorg.conf
     cat >"$stage/aiscale-lightdm.conf" <<LIGHTDM
 [Seat:*]
@@ -120,6 +130,15 @@ if ! timeout 60 python3 -B "$release/deploy/k1mini/camera_time.py" --config "$co
 fi
 
 chmod 0755 "$release/deploy/k1mini/start-installed-screen.sh"
+if [[ $kiosk == true ]]; then
+    # The dedicated session takes update.lock before launching the application.
+    # Serialize display switches separately and release the build lock first.
+    exec 9>&-
+    sudo bash "$release/deploy/k1mini/kiosk/switch.sh" apply "$mode" "$release"
+    printf '%s: installed ' "$name"
+    cat "$release/revision"
+    exit 0
+fi
 previous=$(readlink "$store/current" || true)
 switch_release() {
     ln -sfn "$1" "$store/current.next"

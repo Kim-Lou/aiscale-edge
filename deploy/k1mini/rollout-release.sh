@@ -41,9 +41,9 @@ rollout() {
 }
 
 if [[ "$board" == both || "$board" == scale001 ]]; then
-    rollout scale001 kickpi@192.168.1.121 || failed=1
+    rollout scale001 "kickpi@${SCALE001_HOST:-192.168.1.121}" || failed=1
 fi
 if [[ "$board" == both || "$board" == scale002 ]]; then
-    rollout scale002 kickpi@192.168.1.136 || failed=1
+    rollout scale002 "kickpi@${SCALE002_HOST:-192.168.1.137}" || failed=1
 fi
 exit "$failed"
